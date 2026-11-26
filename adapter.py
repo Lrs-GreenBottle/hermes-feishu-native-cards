@@ -1,0 +1,442 @@
+"""Aggregate native send/edit payloads; bundled adapter retains auth/media/routing."""
+import asyncio
+import json
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field
+
+from gateway.platforms.base import SendResult, _thread_metadata_for_event
+from gateway.platforms.base_delivery_ledger import ledger_bracket
+from gateway.platforms.event import ProcessingOutcome
+from gateway.warning_notifications import diagnostic_wake_muted
+from plugins.platforms.feishu import adapter as bundled
+
+from .cards import MAX_CARD_BYTES, build_card, build_cards
+from .delivery import CardRejected, card_request, send_quoted_answer
+from .native_transport import answer_receipts, bypass, install, purpose, turn
+
+log = logging.getLogger(__name__)
+UPDATE_INTERVAL = .12
+RATE_LIMIT_DELAYS = (.5, 1.0, 2.0)
+
+
+def footer_settings():
+    from hermes_cli.config import load_config_readonly
+    cfg = load_config_readonly()
+    settings = ((((cfg.get('plugins') or {}).get('entries') or {}).get('feishu-native-reasoning') or {}).get('settings') or {})
+    footer = settings.get('footer') or {}
+    return {'status': footer.get('status') is True}
+
+
+def process_display_enabled():
+    from hermes_cli.config import load_config_readonly
+    from gateway.display_config import resolve_display_setting, resolve_tool_progress
+    from agent.secret_scope import get_secret
+    cfg = load_config_readonly()
+    return (any(resolve_display_setting(cfg, 'feishu', key) is True
+                for key in ('thinking_progress', 'interim_assistant_messages'))
+            or resolve_tool_progress(cfg, 'feishu', get_secret('HERMES_TOOL_PROGRESS_MODE'))[0] not in ('off', 'log'))
+
+
+@dataclass(kw_only=True)
+class CardPage:
+    card_id: str | None = None
+    message_id: str | None = None
+    sequence: int = 0
+    uncertain_send: bool = False
+    last_payload: str | None = None
+    stream_closed: bool = False
+
+
+@dataclass
+class NativeTurnCard(CardPage):
+    """The controller is also page one; continuation pages use the same transport state."""
+    adapter: object
+    event: object
+    session_key: str = ''
+    clock: object = time.monotonic
+    footer: dict = field(default_factory=footer_settings)
+    blocks: dict = field(default_factory=dict)
+    transport_owners: set = field(default_factory=set)
+    final_sources: dict = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    answer_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    phase: str = 'running'
+    process_result: object = None
+    final_result: object = None
+    final_content: str = ''
+    final_chunks: list | None = None
+    final_request_id: str | None = None
+    final_uncertain: bool = False
+    extra_pages: list = field(default_factory=list)
+    page_budget: int = MAX_CARD_BYTES
+    needs_sync: bool = True
+    elapsed_ms: float = 0
+    last_update: float = 0
+    nonce: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+
+    def __post_init__(self):
+        self.started_at = self.clock()
+
+    def owns_request(self, event):
+        return self.event is event or bool(event.message_id and event.message_id == self.event.message_id
+                                           and event.source.chat_id == self.event.source.chat_id)
+
+    @property
+    def request_id(self):
+        # Core confirms a redirect by updating BOTH the reply override and ledger identity.
+        # A queued chain's ledger id alone must not transfer the opener's ownership.
+        redirected = getattr(self.event, 'reply_anchor_override', None) is not None
+        return (getattr(self.event, 'ledger_message_id', None) if redirected else None) or self.event.message_id
+
+    def pages(self):
+        return [self, *self.extra_pages]
+
+    async def request(self, method, path, body, *, sequenced=False, page=None):
+        page = page or self
+        for attempt in range(len(RATE_LIMIT_DELAYS) + 1):
+            payload = dict(body)
+            if sequenced:
+                page.sequence += 1
+                payload.update(sequence=page.sequence, uuid=str(uuid.uuid4()))
+            try:
+                return await card_request(self.adapter, method, path, payload)
+            except CardRejected as exc:
+                if exc.code != 230020 or attempt == len(RATE_LIMIT_DELAYS):
+                    raise
+                await asyncio.sleep(RATE_LIMIT_DELAYS[attempt])
+
+    async def operation(self, method, suffix, *, page=None, **body):
+        page = page or self
+        return await self.request(method, f'cards/{page.card_id}{suffix}', body, sequenced=True, page=page)
+
+    async def ensure_card(self, payload, page, running):
+        if page.message_id:
+            return
+        if page.uncertain_send:
+            raise RuntimeError('Process card send outcome unknown; refusing a duplicate')
+        if not page.card_id:
+            data = await self.request('POST', 'cards', {'type': 'card_json',
+                'data': payload})
+            page.card_id = data['card_id']
+            page.last_payload = payload
+            page.stream_closed = not running
+        else:
+            # An IM rejection leaves the CardKit object alive, with the previous body.
+            await self._flush_page(payload, page)
+        content = json.dumps({'type': 'card', 'data': {'card_id': page.card_id}})
+        page.uncertain_send = True
+        response = await self.adapter._send_raw_message(chat_id=self.event.source.chat_id,
+            msg_type='interactive', payload=content, reply_to=None,
+            metadata=_thread_metadata_for_event(self.event))
+        result = self.adapter._finalize_send_result(response, 'Card send failed')
+        if not result.success:
+            page.uncertain_send = False
+            raise CardRejected(getattr(response, 'code', -1))
+        if not result.message_id:
+            raise RuntimeError('Process send acknowledged without a message receipt')
+        page.uncertain_send = False
+        page.message_id = result.message_id
+        self.last_update = self.clock()
+        log.info('Native outgoing process card created')
+
+    async def _flush_page(self, payload, page):
+        if payload == page.last_payload:
+            return
+        if self.phase == 'running':
+            await asyncio.sleep(max(0, UPDATE_INTERVAL - (self.clock() - self.last_update)))
+        await self.operation('PUT', '', page=page, card={'type': 'card_json',
+            'data': payload})
+        page.last_payload = payload
+        self.last_update = self.clock()
+
+    async def _close_page(self, page):
+        if not page.stream_closed:
+            await self.operation('PATCH', '/settings', page=page,
+                                 settings=json.dumps({'config': {'streaming_mode': False}}))
+            page.stream_closed = True
+
+    async def flush_live(self):
+        self.needs_sync = True
+        while True:
+            try:
+                await self._sync_pages()
+                self.needs_sync = False
+                return
+            except CardRejected as exc:
+                if exc.code != 200860:
+                    raise
+                # Some rendered Markdown costs more than its JSON. A definitive rejection
+                # permits smaller continuation pages; never discard source content.
+                self.page_budget //= 2
+
+    async def _sync_pages(self):
+        cards = build_cards(self)
+        for index, card in enumerate(cards):
+            if index > len(self.extra_pages):
+                self.extra_pages.append(CardPage())
+            page = self if index == 0 else self.extra_pages[index - 1]
+            payload = json.dumps(card, ensure_ascii=False)
+            running = card['config']['streaming_mode']
+            if not (page.uncertain_send and not running):
+                await self.ensure_card(payload, page, running)
+            if not running:
+                await self._close_page(page)
+            await self._flush_page(payload, page)
+        # Editing or deleting a long message can make previously published tail pages obsolete.
+        while len(self.extra_pages) >= len(cards):
+            page = self.extra_pages[-1]
+            if page.uncertain_send:
+                raise RuntimeError('Continuation publish outcome unknown; cannot confirm removal')
+            if page.message_id and not await self.adapter.delete_message(self.event.source.chat_id, page.message_id):
+                raise RuntimeError('Continuation card deletion failed')
+            self.extra_pages.pop()
+
+    async def clear_empty_pages(self):
+        payload = json.dumps(build_card(self), ensure_ascii=False)
+        for page in self.pages():
+            if not page.message_id and not page.uncertain_send:
+                continue
+            await self._close_page(page)
+            await self._flush_page(payload, page)
+            if page.uncertain_send or not await self.adapter.delete_message(self.event.source.chat_id, page.message_id):
+                return False
+            page.message_id = page.card_id = None
+        self.extra_pages.clear()
+        return True
+
+    async def put(self, content, scope, handle=None):
+        async with self.lock:
+            if self.phase != 'running':
+                return SendResult(success=False, error='Native process turn already closed')
+            if handle is not None and handle not in self.blocks:
+                return SendResult(success=False, error='Unknown native process handle')
+            try:
+                from agent.redact_phone_policy import redact_for_chat_egress
+                text = redact_for_chat_egress(self.adapter.format_message(content))
+            except Exception:
+                text = '［原生出站正文无法安全脱敏，已隐藏］'
+            # Keep the bundled transport's own plain-text versus Markdown choice.
+            # A plain native error starting with '1.' must not acquire list formatting.
+            markdown = self.adapter._build_outbound_payload(text)[0] == 'post'
+            self.transport_owners.add(scope.owner)
+            is_new = handle is None
+            if handle is None:
+                handle = f'nf_{self.nonce}_{len(self.blocks) + 1}'
+                self.blocks[handle] = {'text': text,
+                    'active': True, 'markdown': markdown, 'element_id': f'native_{len(self.blocks) + 1}'}
+                self.needs_sync = True
+            else:
+                block = self.blocks[handle]
+                if block['text'] != text or block['markdown'] != markdown or not block['active']:
+                    block.update(text=text, markdown=markdown, active=True)
+                    self.needs_sync = True
+            try:
+                if self.needs_sync:
+                    await self.flush_live()
+            except Exception as exc:
+                # Don't manufacture success from a buffer or invent an actual Feishu ID.
+                if is_new and not any(page.uncertain_send for page in self.pages()):
+                    self.blocks[handle]['active'] = False
+                log.warning('Native process transport failed (%s)', type(exc).__name__)
+                return SendResult(success=False, error='Native process card delivery failed')
+            return SendResult(success=True, message_id=handle, raw_response={
+                'process_only': True, 'virtual_process_handle': True,
+                'card_message_id': self.message_id, 'card_id': self.card_id,
+                'card_message_ids': tuple(page.message_id for page in self.pages() if page.message_id)})
+
+    def prepare_final(self, text):
+        self.phase = 'completed'  # close admission before waiting for an in-flight API update
+        for block in self.blocks.values():
+            # Raw stream previews never enter blocks. Hide only an exact copy
+            # of the authoritative completed final; preserve other native text.
+            if text and block['text'] == text:
+                if block['active']:
+                    self.process_result = None
+                block['active'] = False
+
+    async def finish(self, status='completed'):
+        if self.process_result is not None:
+            return self.process_result
+        self.phase = status
+        async with self.lock:
+            if self.process_result is not None:
+                return self.process_result
+            if not self.stream_closed:
+                self.elapsed_ms = max(0, (self.clock() - self.started_at) * 1000)
+            visible = any(b['active'] for b in self.blocks.values())
+            published = any(page.message_id or page.uncertain_send for page in self.pages())
+            if not published and not visible:
+                self.process_result = SendResult(success=True, raw_response={'process_only': True, 'empty': True})
+                return self.process_result
+            if visible:
+                await self.flush_live()
+            else:
+                if not await self.clear_empty_pages():
+                    return SendResult(success=False, message_id=self.message_id,
+                                      error='Empty process card deletion failed', raw_response={'process_only': True})
+            uncertain = any(page.uncertain_send for page in self.pages())
+            self.process_result = SendResult(success=not uncertain, message_id=self.message_id,
+                error='Process publish outcome unknown' if uncertain else None,
+                raw_response={'process_only': True, 'publish_uncertain': uncertain})
+            log.info('Native process card finalized (%d native messages)',
+                     sum(b['active'] for b in self.blocks.values()))
+            return self.process_result
+
+
+class CardFeishuAdapter(bundled.FeishuAdapter):
+    async def connect(self, *, is_reconnect=False):
+        install()  # purpose annotations only; no native config/producer is suppressed
+        connected = await super().connect(is_reconnect=is_reconnect)
+        if connected:
+            log.info('Native-outgoing Feishu adapter connected (local v0.7; transport aggregation; release 0.7; immediate-status)')
+        return connected
+
+    def _new_turn_card(self, event, session_key):
+        with self._media_delivery_scope(event.source):
+            muted = diagnostic_wake_muted(event)
+        skip = (muted or (getattr(event.source, 'profile', '') or '') not in ('', 'default')
+                or str(event.text or '').lstrip().startswith(('/', '!')))
+        return None if skip else NativeTurnCard(self, event, session_key)
+
+    async def _process_message_background(self, event, session_key):
+        state = self._new_turn_card(event, session_key)
+        token = turn.set(state)
+        try:
+            await super()._process_message_background(event, session_key)
+        finally:
+            turn.reset(token)
+
+    async def on_processing_start(self, event):
+        previous = turn.get()
+        if previous is not None and not previous.owns_request(event):
+            # The core drains real queued follow-ups recursively without entering
+            # _process_message_background again. This native lifecycle hook DOES run.
+            turn.set(None)  # unresolved ownership must never reuse the previous request
+            runner = getattr(self, 'gateway_runner', None)
+            resolver = getattr(runner, '_session_key_for_source', None)
+            if callable(resolver):
+                try:
+                    turn.set(self._new_turn_card(event, resolver(event.source)))
+                except Exception as exc:
+                    log.warning('Queued process card ownership unresolved (%s)', type(exc).__name__)
+            if previous.process_result is None:
+                try:
+                    await previous.finish(status='cancelled' if previous.phase == 'running' else previous.phase)
+                except Exception as exc:
+                    log.warning('Previous process card close failed (%s)', type(exc).__name__)
+        state = turn.get()
+        if state is not None and state.adapter is self and state.owns_request(event) and state.phase == 'running':
+            with self._media_delivery_scope(event.source):
+                show_status = process_display_enabled()
+            if show_status:
+                async with state.lock:
+                    if not state.card_id and not state.uncertain_send:
+                        try:
+                            await state.flush_live()  # processing state first; no model content is invented
+                        except Exception as exc:
+                            log.warning('Initial process card unavailable (%s); native processing continues', type(exc).__name__)
+        await super().on_processing_start(event)
+
+    def _native_target(self, chat_id):
+        state = turn.get()
+        return state if (not bypass.get() and state is not None and state.adapter is self
+                         and str(chat_id) == str(state.event.source.chat_id)) else None
+
+    def _finalize_send_result(self, response, default_message):
+        result = super()._finalize_send_result(response, default_message)
+        capture = answer_receipts.get()
+        if capture is not None and capture[0] is self and result.success and result.message_id:
+            if result.message_id not in capture[1]:
+                capture[1].append(result.message_id)
+        return result
+
+    async def _native_final(self, state, content, metadata, scope=None) -> SendResult:
+        text = scope.final_text if scope is not None and scope.final_text is not None else content
+        result, _delivery_adapter = await self.send_final_ledgered(state.event, state.session_key, text,
+            metadata if metadata is not None else _thread_metadata_for_event(state.event), reply_to=None)
+        return result
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None) -> SendResult:
+        state, scope = self._native_target(chat_id), purpose.get()
+        if state is not None and scope is not None:
+            if scope.lane == 'stream':
+                return SendResult(success=False, error='Native reply segment is not complete')
+            if scope.lane == 'final':
+                return await self._native_final(state, content, metadata, scope)
+            return await state.put(content, scope)
+        # Clarify/approval, media, other chats/profiles and unknown message purposes
+        # remain native. Never classify them by keywords in their text.
+        return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+
+    async def edit_message(self, chat_id, message_id, content, *, finalize=False, metadata=None) -> SendResult:
+        state, scope = self._native_target(chat_id), purpose.get()
+        if state is not None and message_id in state.blocks:
+            if scope is None:
+                return SendResult(success=False, error='Native process edit is missing a transport purpose')
+            if scope.lane == 'stream':
+                return SendResult(success=False, error='Native reply segment is not complete')
+            if scope.lane == 'final':
+                return await self._native_final(state, content, metadata, scope)
+            return await state.put(content, scope, handle=message_id)
+        return await super().edit_message(chat_id, message_id, content, finalize=finalize)
+
+    async def delete_message(self, chat_id, message_id):
+        state = self._native_target(chat_id)
+        if state is not None and message_id in state.blocks:
+            async with state.lock:
+                block = state.blocks[message_id]
+                if not block['active']:
+                    return True
+                block['active'] = False
+                try:
+                    if any(page.message_id or page.uncertain_send for page in state.pages()):
+                        if state.phase != 'running' and not any(b['active'] for b in state.blocks.values()):
+                            state.process_result = None
+                            removed = await state.clear_empty_pages()
+                            if not removed:
+                                block['active'] = True
+                            return removed
+                        await state.flush_live()
+                except Exception:
+                    block['active'] = True
+                    raise
+            return True
+        return await super().delete_message(chat_id, message_id)
+
+    async def send_final_ledgered(self, event, session_key, text_content, metadata, *,
+                                  reply_to, is_ephemeral_response=False) -> tuple[SendResult, object]:
+        state = turn.get()
+        inbound = getattr(event, 'ledger_message_id', None) or event.message_id
+        matches = (state is not None and state.adapter is self
+                   and event.source.chat_id == state.event.source.chat_id
+                   and (inbound == state.request_id if inbound else state.event is event))
+        if not matches or is_ephemeral_response:
+            token = bypass.set(True)
+            try:
+                return await super().send_final_ledgered(event, session_key, text_content, metadata,
+                    reply_to=reply_to, is_ephemeral_response=is_ephemeral_response)
+            finally:
+                bypass.reset(token)
+
+        async def send(adapter, obligation_id):
+            release = (lambda: self._release_turn_marker(event)) if obligation_id is not None else None
+            return await send_quoted_answer(state, adapter, state.event, text_content, metadata,
+                release_turn_marker=release)
+
+        return await ledger_bracket(self, event, session_key, text_content, send,
+                                    is_ephemeral_response=is_ephemeral_response)
+
+    async def on_processing_complete(self, event, outcome):
+        state = turn.get()
+        if state is not None and state.owns_request(event):
+            status = ('completed' if outcome == ProcessingOutcome.SUCCESS else
+                      'cancelled' if outcome == ProcessingOutcome.CANCELLED else 'error')
+            try:
+                if state.process_result is None or state.phase != status:
+                    state.process_result = None
+                    await state.finish(status=status)
+            except Exception as exc:
+                log.warning('Native card terminal update failed (%s)', type(exc).__name__)
+        await super().on_processing_complete(event, outcome)

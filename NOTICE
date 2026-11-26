@@ -1,0 +1,6 @@
+Card layout in cards.py is adapted from larksuite/openclaw-lark, builder.ts,
+commit dde0be3680d6fd5443cab426c8f4b3216266346a.
+Copyright (c) 2026 Lark Technologies Pte. Ltd. Licensed under MIT; see LICENSE.upstream.
+The loading-image reference is inherited from that layout, not a bundled image.
+Its rendering may depend on Feishu asset availability; do not treat it as a portable uploaded asset.
+This project is independent and is not endorsed by NousResearch or Lark.

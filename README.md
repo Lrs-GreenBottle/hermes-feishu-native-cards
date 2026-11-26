@@ -1,0 +1,97 @@
+# Hermes Feishu Native Cards
+
+Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **0.7**.
+
+**This is an independent, version-coupled adapter experiment, not an official Hermes plugin or an approved Marketplace entry.** It wraps private Hermes transport methods at runtime. That conflicts with the current catalog's [no-core-override rule](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission). The project is published as a reference implementation while requesting a supported upstream transport extension point.
+
+## Behavior
+
+1. When Hermes actually starts processing an eligible message, publish an expanded “思考中” (processing/thinking) status card. This status is not model reasoning.
+2. Put native, completed progress messages into the same card, in arrival order. Native edits update their original positions.
+3. Preserve the full native process text across continuation cards when necessary; there is no plugin-wide total-text cutoff or oldest-message eviction.
+4. At completion, close streaming and collapse the process cards, showing elapsed time.
+5. Send the final answer separately, quoting the triggering message. Corrections keep confirmed message receipts, update changed chunks, and remove obsolete tail chunks.
+
+A turn that has no progress text removes its initial placeholder when delivering the final answer. Cancellation cleans an empty placeholder too. A failed initial status publish does not prevent native processing. Ambiguous publish results are not blindly republished by the plugin; the native delivery ledger remains responsible for final recovery.
+
+The adapter does not generate reasoning, summarize tools, translate messages, add prompts, or call a model. It aggregates what Hermes already decided to expose. Unknown message purposes, approvals, commands and media retain the bundled paths. All process surfaces off means no initial process card.
+
+## Compatibility and limitations
+
+- Verified against Hermes `v0.23.3`, commit `caafe5389ae585ef77387a962aee05b1bcf17029`, using its Python environment and bundled Feishu SDK. Compatibility with another commit must be rechecked; the manifest range is not a claim that every later patch has been tested.
+- This published 0.7 snapshot is scoped to the **default profile**. Locally customized named-profile copies are not included. Do not install this snapshot into another profile expecting automatic support.
+- It registers the Feishu platform factory using the bundled registration metadata, subclasses the bundled adapter, and wraps private `GatewayStreamConsumer` / `GatewayTurnProgressMixin` methods. It does not edit Hermes files on disk, but it does change their in-process method bindings.
+- Both `thinking_progress` and `interim_assistant_messages` may surface similar text in some provider paths. This adapter preserves independent native messages rather than guessing that similar text is a duplicate. For commentary-only progress, use the configuration below.
+- Enabling `thinking_progress` does not guarantee a model will supply a reasoning event. `show_reasoning` may instead prepend the last reasoning block to the final answer; it is not a separate live-card source.
+- The loading image key is inherited from the upstream card layout. Availability may differ across Feishu applications; the status text and card updates do not depend on that image. See `NOTICE`.
+- Network ambiguity prevents a platform-wide exactly-once guarantee. Hermes/SDK retries and delivery-ledger recovery still have their own semantics.
+- The existing Feishu app needs the CardKit and messaging permissions required by the API calls below. This project does not auto-grant permissions or reauthorize your bot.
+
+## Installation (custom Git source; not a catalog listing)
+
+First configure and verify the bundled Feishu channel in Hermes. Review the source and compatibility warning before installing this experimental override.
+
+```sh
+hermes plugins install Lrs-GreenBottle/hermes-feishu-native-cards
+hermes gateway restart
+```
+
+For an immutable installation, append `--ref` followed by the full 40-character commit SHA published with the release (tags are not accepted by that option).
+
+The plugin name remains `feishu-native-reasoning`; the repository name is `hermes-feishu-native-cards`. The default-profile factory replaces that profile's bundled Feishu transport registration. It uses the bundled bot credentials, connection, routing and media implementation; it is not a second WebSocket bot.
+
+Example native display settings (merge only the relevant keys into your existing configuration):
+
+```yaml
+display:
+  platforms:
+    feishu:
+      thinking_progress: false
+      interim_assistant_messages: true
+      show_reasoning: false
+      streaming: false
+      tool_progress: all
+      tool_progress_command: false
+      tool_progress_grouping: separate
+```
+
+Use `tool_progress: off` if you do not want tool entries. These are Hermes controls, not an additional plugin content policy. The status footer is off by default; an existing `plugins.entries.feishu-native-reasoning.settings.footer.status: true` enables it.
+
+To stop using the override, disable this plugin using Hermes's plugin management, then restart the gateway to clear runtime wrappers and restore the bundled adapter.
+
+## Data and side effects
+
+- **Network:** Feishu CardKit entity create/update/settings calls; native Feishu messaging/reply/edit/delete and reaction calls. Host/domain selection and authentication are inherited from the bundled adapter. No telemetry or extra model requests.
+- **Reads:** Hermes configuration via `load_config_readonly`, the profile-scoped `HERMES_TOOL_PROGRESS_MODE` via `get_secret`, and native messages already destined for the channel.
+- **Memory:** Per-turn process text, card IDs/sequences and delivery receipts; no separate persistent conversation archive is created by this plugin.
+- **Writes:** Feishu card/message changes and the existing Hermes native final-delivery ledger. Diagnostic messages go through Hermes logging.
+- **No direct credential-store reads:** The plugin does not open `.env`, `auth.json`, browser data, or a keychain. Credentials remain in the bundled transport.
+- No shell commands, self-updater, extra background daemon, or disk patcher is installed.
+
+## Tests and validation
+
+Use the Python environment of the tested Hermes checkout. Set `HERMES_CHECKOUT` to that checkout, then run:
+
+```sh
+PYTHONPATH="$HERMES_CHECKOUT" "$HERMES_CHECKOUT/venv/bin/python3" run_tests.py
+hermes plugins doctor . --ci
+hermes plugins validate . --json
+```
+
+`doctor` import/registration checks passing does **not** mean catalog eligibility. Catalog validation is expected to flag runtime core overrides and private interfaces; this is disclosed rather than suppressed.
+
+The source snapshot has 129 offline regression tests, including real native consumer/ledger interfaces with mocked network, 320 deterministic state transitions, long UTF-8 text and code fences, partial failures, unknown publish results, redirect/thread ownership, cancellation and initial status timing. An assertion-based test checks the initial card exists before the first process body and that later progress uses the same message ID.
+
+Local real-API checks additionally confirmed an initial status without model output, updating the same card, closing/folding and a separately quoted final correction. These checks were scripted, not a new real-model benchmark. No private screenshots, chat transcripts, credentials or live API receipts are committed. Neither universal model-token savings nor a fixed first-card latency is claimed.
+
+## Upstream direction
+
+A supported post-policy, post-format outgoing-message transport boundary would let card adapters observe request identity, native message purpose, edits/deletes and final-delivery receipts without wrapping private methods. The existing raw stream observer alone does not provide those semantics. See [UPSTREAM.md](UPSTREAM.md) for the proposed integration contract and related issues.
+
+## 中文说明
+
+这是飞书过程卡的独立实验实现，不是 Hermes 官方插件，也尚不符合官方目录禁止运行时包装核心方法的收录要求。版本 0.7 先显示处理状态卡，原生进度到达后更新同一卡片，结束折叠，最终答复独立引用。卡片不会生成模型没有提供的思考。当前公开快照只支持默认 profile；本机定制配置、账号、聊天记录和实际消息收据不会公开。运行源码、离线测试和第三方许可说明均包含在仓库中。
+
+## License
+
+MIT. Card layout derives from `larksuite/openclaw-lark` under MIT; original attribution is retained in `LICENSE.upstream`, `NOTICE`, and `cards.py`. No affiliation or endorsement is implied.
