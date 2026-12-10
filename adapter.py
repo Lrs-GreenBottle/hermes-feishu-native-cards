@@ -10,7 +10,9 @@ from gateway.platforms.base import SendResult, _thread_metadata_for_event
 from gateway.platforms.base_delivery_ledger import ledger_bracket
 from gateway.platforms.event import ProcessingOutcome
 from gateway.warning_notifications import diagnostic_wake_muted
-from plugins.platforms.feishu import adapter as bundled
+from .feishu_bridge import feishu_adapter
+
+bundled = feishu_adapter()
 
 from .cards import MAX_CARD_BYTES, build_card, build_cards
 from .delivery import CardRejected, card_request, send_quoted_answer
@@ -310,9 +312,10 @@ class CardFeishuAdapter(bundled.FeishuAdapter):
 
     async def on_processing_start(self, event):
         previous = turn.get()
-        if previous is not None and not previous.owns_request(event):
-            # The core drains real queued follow-ups recursively without entering
-            # _process_message_background again. This native lifecycle hook DOES run.
+        background = hasattr(event, '_feishu_background_card')
+        if (previous is None and background) or (previous is not None and not previous.owns_request(event)):
+            # Queued follow-ups and claimed background completions start at this hook
+            # without an adapter task to create their card first.
             turn.set(None)  # unresolved ownership must never reuse the previous request
             runner = getattr(self, 'gateway_runner', None)
             resolver = getattr(runner, '_session_key_for_source', None)
@@ -321,13 +324,15 @@ class CardFeishuAdapter(bundled.FeishuAdapter):
                     turn.set(self._new_turn_card(event, resolver(event.source)))
                 except Exception as exc:
                     log.warning('Queued process card ownership unresolved (%s)', type(exc).__name__)
-            if previous.process_result is None:
+            if previous is not None and previous.process_result is None:
                 try:
                     await previous.finish(status='cancelled' if previous.phase == 'running' else previous.phase)
                 except Exception as exc:
                     log.warning('Previous process card close failed (%s)', type(exc).__name__)
         state = turn.get()
         if state is not None and state.adapter is self and state.owns_request(event) and state.phase == 'running':
+            if background:
+                event._feishu_background_card = state
             with self._media_delivery_scope(event.source):
                 show_status = process_display_enabled()
             if show_status:
@@ -337,7 +342,8 @@ class CardFeishuAdapter(bundled.FeishuAdapter):
                             await state.flush_live()  # processing state first; no model content is invented
                         except Exception as exc:
                             log.warning('Initial process card unavailable (%s); native processing continues', type(exc).__name__)
-        await super().on_processing_start(event)
+        if not background:
+            await super().on_processing_start(event)
 
     def _native_target(self, chat_id):
         state = turn.get()
@@ -412,7 +418,7 @@ class CardFeishuAdapter(bundled.FeishuAdapter):
         matches = (state is not None and state.adapter is self
                    and event.source.chat_id == state.event.source.chat_id
                    and (inbound == state.request_id if inbound else state.event is event))
-        if not matches or is_ephemeral_response:
+        if not matches or is_ephemeral_response or hasattr(event, '_feishu_background_card'):
             token = bypass.set(True)
             try:
                 return await super().send_final_ledgered(event, session_key, text_content, metadata,
@@ -429,8 +435,8 @@ class CardFeishuAdapter(bundled.FeishuAdapter):
                                     is_ephemeral_response=is_ephemeral_response)
 
     async def on_processing_complete(self, event, outcome):
-        state = turn.get()
-        if state is not None and state.owns_request(event):
+        state = getattr(event, '_feishu_background_card', None) or turn.get()
+        if state is not None and state.adapter is self and state.owns_request(event):
             status = ('completed' if outcome == ProcessingOutcome.SUCCESS else
                       'cancelled' if outcome == ProcessingOutcome.CANCELLED else 'error')
             try:
@@ -439,4 +445,5 @@ class CardFeishuAdapter(bundled.FeishuAdapter):
                     await state.finish(status=status)
             except Exception as exc:
                 log.warning('Native card terminal update failed (%s)', type(exc).__name__)
-        await super().on_processing_complete(event, outcome)
+        if not hasattr(event, '_feishu_background_card'):
+            await super().on_processing_complete(event, outcome)

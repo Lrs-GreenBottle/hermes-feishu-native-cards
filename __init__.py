@@ -1,10 +1,10 @@
 """Wrap native Feishu output; never subscribe to model/tool content events."""
 from .adapter import CardFeishuAdapter
+from .feishu_bridge import platform_options
 
 
-def register(ctx):
-    if ctx.profile_name != 'default':
-        return
+def _legacy_options():
+    """Pre-0.23.6 layout: core's bundled adapter module owns ``register(ctx)``."""
     from plugins.platforms.feishu.adapter import register as bundled_register
 
     class Capture:
@@ -13,6 +13,12 @@ def register(ctx):
 
     capture = Capture()
     bundled_register(capture)
-    options = dict(capture.options)
+    return capture.options
+
+
+def register(ctx):
+    if ctx.profile_name != 'default':
+        return
+    options = platform_options(_legacy_options)
     options['adapter_factory'] = CardFeishuAdapter
     ctx.register_platform(**options)

@@ -12,13 +12,15 @@ Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **0.7**
 4. At completion, close streaming and collapse the process cards, showing elapsed time.
 5. Send the final answer separately, quoting the triggering message. Corrections keep confirmed message receipts, update changed chunks, and remove obsolete tail chunks.
 
+Background-process completions handled by the session gateway get their own process card. Their final answer is delivered separately without a quote when there is no triggering chat message for that turn.
+
 A turn that has no progress text removes its initial placeholder when delivering the final answer. Cancellation cleans an empty placeholder too. A failed initial status publish does not prevent native processing. Ambiguous publish results are not blindly republished by the plugin; the native delivery ledger remains responsible for final recovery.
 
 The adapter does not generate reasoning, summarize tools, translate messages, add prompts, or call a model. It aggregates what Hermes already decided to expose. Unknown message purposes, approvals, commands and media retain the bundled paths. All process surfaces off means no initial process card.
 
 ## Compatibility and limitations
 
-- Verified against Hermes `v0.23.3`, commit `caafe5389ae585ef77387a962aee05b1bcf17029`, using its Python environment and bundled Feishu SDK. Compatibility with another commit must be rechecked; the manifest range is not a claim that every later patch has been tested.
+- The original 0.7 release was tested on Hermes `v0.23.3` with bundled Feishu. The background completion update was tested on Hermes `v0.23.6` with the official Feishu plugin and simulated transport.
 - This published 0.7 snapshot is scoped to the **default profile**. Locally customized named-profile copies are not included. Do not install this snapshot into another profile expecting automatic support.
 - It registers the Feishu platform factory using the bundled registration metadata, subclasses the bundled adapter, and wraps private `GatewayStreamConsumer` / `GatewayTurnProgressMixin` methods. It does not edit Hermes files on disk, but it does change their in-process method bindings.
 - Both `thinking_progress` and `interim_assistant_messages` may surface similar text in some provider paths. This adapter preserves independent native messages rather than guessing that similar text is a duplicate. For commentary-only progress, use the configuration below.

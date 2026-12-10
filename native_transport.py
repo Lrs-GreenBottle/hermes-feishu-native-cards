@@ -195,3 +195,5 @@ def install():
         _wrap_sync(cls, name)
     for name in receipts:
         _wrap_receipt(GatewayStreamConsumer, name)
+    from . import background_completion
+    background_completion.install()

@@ -3,8 +3,10 @@ import json
 import logging
 import re
 from gateway.platforms.base import SendResult
-from plugins.platforms.feishu import adapter as bundled
+from .feishu_bridge import feishu_adapter
 from .native_transport import answer_receipts, bypass
+
+bundled = feishu_adapter()
 
 log = logging.getLogger(__name__)
 

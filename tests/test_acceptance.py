@@ -24,6 +24,10 @@ from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
 from gateway.config import Platform
+from gateway.platform_registry import PlatformEntry, platform_registry
+
+pkg.register(NS(profile_name='default',
+                register_platform=lambda **kwargs: platform_registry.register(PlatformEntry(**kwargs))))
 from gateway.run_turn_progress import GatewayTurnProgressMixin
 from gateway.stream_consumer import GatewayStreamConsumer
 
@@ -31,7 +35,7 @@ from gateway.stream_consumer import GatewayStreamConsumer
 class Acceptance(unittest.IsolatedAsyncioTestCase):
     def fixture(self):
         event = MessageEvent(text='fixture request', message_id='om_fixture_request',
-            source=SessionSource(platform=Platform.FEISHU, chat_id='oc_fixture', chat_type='dm'))
+            source=SessionSource(platform=Platform('feishu'), chat_id='oc_fixture', chat_type='dm'))
         adapter = object.__new__(a.CardFeishuAdapter)
         adapter._send_raw_message = AsyncMock(return_value=NS(code=0))
         adapter._finalize_send_result = lambda *_: SendResult(success=True, message_id='om_process_fixture')

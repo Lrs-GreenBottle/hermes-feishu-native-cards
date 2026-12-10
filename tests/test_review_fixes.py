@@ -14,7 +14,7 @@ class ReviewFixes(unittest.IsolatedAsyncioTestCase):
     with_state = Fixture.with_state
 
     def real_ledger(self, adapter):
-        adapter.platform = a.bundled.Platform.FEISHU
+        adapter.platform = a.bundled.Platform('feishu')
         adapter._final_delivery_adapter = lambda source: adapter
         adapter._record_delivery_obligation = AsyncMock(return_value=None)
         adapter._release_turn_marker = AsyncMock()
