@@ -23,7 +23,12 @@ class ToolFailures(unittest.IsolatedAsyncioTestCase):
                 await state.put('Earlier progress', n.Purpose('process', 1))
                 runner.progress_callback('tool.completed', 'terminal', is_error=False, result={'exit_code': 0})
                 runner.progress_callback('tool.completed', 'terminal', is_error=True,
-                                         result={'exit_code': 1, 'error': 'fixture permission denied'})
+                                         result={'exit_code': 1, 'error': None})
+                runner.progress_callback('tool.completed', 'terminal', is_error=True,
+                                         result='{"exit_code": 2, "output": "fixture diagnostic"}')
+                runner.progress_callback('tool.completed', 'terminal', is_error=True,
+                                         result={'exit_code': 1, 'status': 'error',
+                                                 'error': 'Blocked: fixture permission denied'})
                 await state.finish()
         finally:
             n.turn.reset(token)
@@ -33,6 +38,6 @@ class ToolFailures(unittest.IsolatedAsyncioTestCase):
         error = panel['elements'][1]['text']
         self.assertEqual(error['text_color'], 'red')
         self.assertIn('terminal 执行出错', error['content'])
-        self.assertIn('fixture permission denied', error['content'])
+        self.assertIn('Blocked: fixture permission denied', error['content'])
         self.assertTrue(state.stream_closed)
         adapter._send_raw_message.assert_awaited_once()

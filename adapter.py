@@ -16,6 +16,7 @@ bundled = feishu_adapter()
 
 from .cards import MAX_CARD_BYTES, build_card, build_cards
 from .delivery import CardRejected, card_request, send_quoted_answer
+from .forward_quote import ForwardQuoteMixin
 from .native_transport import answer_receipts, bypass, install, purpose, turn
 from .settlement import CLOSE_SETTINGS, CardSettlement, claim
 
@@ -323,7 +324,7 @@ class NativeTurnCard(CardPage):
             return self.process_result
 
 
-class CardFeishuAdapter(bundled.FeishuAdapter):
+class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
     async def connect(self, *, is_reconnect=False):
         install()  # purpose annotations only; no native config/producer is suppressed
         connected = await super().connect(is_reconnect=is_reconnect)
@@ -335,7 +336,7 @@ class CardFeishuAdapter(bundled.FeishuAdapter):
                     self._card_settlement_task = asyncio.create_task(self._card_settlement.run())
                 except OSError as exc:
                     log.warning('Feishu process card recovery unavailable (%s)', type(exc).__name__)
-            log.info('Native-outgoing Feishu adapter connected (v1.0.0; recoverable close; transport aggregation)')
+            log.info('Native-outgoing Feishu adapter connected (v1.0.0; recoverable close; transport aggregation; forward quote pairing)')
         return connected
 
     async def disconnect(self):
