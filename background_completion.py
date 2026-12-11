@@ -1,4 +1,4 @@
-"""Attach a process card to a claimed background-process completion."""
+"""Bind process cards to the native gateway's claimed turns."""
 from contextlib import asynccontextmanager
 from functools import wraps
 import json
@@ -49,12 +49,25 @@ def install():
     @asynccontextmanager
     async def completion_scope(authority, row, event, captured):
         token = turn.set(turn.get())
+        native = not event.internal and event.message_id and 'native_text_v1' in row['payload']
+        adapter = authority.runner._adapter_for_source(event.source) if native else None
+        owns_claim = isinstance(adapter, CardFeishuAdapter)
         try:
+            if owns_claim:
+                # A FIFO task's context may belong to another message that woke it.
+                key = (event.source.chat_id, event.message_id)
+                state = getattr(adapter, '_feishu_ingress_cards', {}).get(key)
+                turn.set(state)
+                event._feishu_claim_card = state
+                if state is not None:
+                    await adapter._publish_process_status(state, event)
+                else:
+                    lifecycle._turns(authority).setdefault(row['admission_id'], None)
             async with producer_turn(authority, row, event, captured):
                 yield
         finally:
             # A later FIFO turn must not inherit this card. Settlement closes it via the event.
-            if hasattr(event, '_feishu_background_card'):
+            if owns_claim or hasattr(event, '_feishu_background_card'):
                 turn.reset(token)
 
     open_completion._native_container_package = __package__

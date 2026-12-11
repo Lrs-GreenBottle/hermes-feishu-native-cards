@@ -2,4 +2,4 @@ name: feishu-native-reasoning
 kind: platform
 version: "0.7"
 description: Aggregate native Feishu progress into collapsible cards with a separate quoted final reply.
-requires_hermes: ">=0.23.3,<0.24.0"
+requires_hermes: ">=0.23.3,<=1.0.0"
