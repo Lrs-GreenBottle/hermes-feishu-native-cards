@@ -111,6 +111,8 @@ async def send_quoted_answer(state, adapter, event, text_content, metadata, *, r
                 result = await _correct_answer(state, adapter, event, text_content, anchor, metadata)
             else:
                 try:
+                    from .tool_failures import drain
+                    await drain(state)
                     state.prepare_final(text_content)
                     await state.finish(status='completed')
                 except Exception as exc:

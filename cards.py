@@ -68,6 +68,8 @@ def _element(block, text, part=0):
         item = {'tag': 'markdown', 'content': text, 'text_size': 'notation'}
     else:
         item = {'tag': 'div', 'text': {'tag': 'plain_text', 'content': text, 'text_size': 'notation'}}
+        if block.get('error'):
+            item['text']['text_color'] = 'red'
     # CardKit cannot change an existing component's tag; a format change needs a new element ID.
     ident = block['element_id'] + ('m' if block.get('markdown', True) else 't')
     item.update(element_id=ident if not part else f'{ident}_p{part:x}', margin='0px')

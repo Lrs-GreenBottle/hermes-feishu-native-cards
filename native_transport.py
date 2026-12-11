@@ -195,5 +195,18 @@ def install():
         _wrap_sync(cls, name)
     for name in receipts:
         _wrap_receipt(GatewayStreamConsumer, name)
+    original = GatewayTurnProgressMixin.progress_callback
+    if not _wrapped_here(original):
+        from .tool_failures import report
+
+        @wraps(original)
+        def progress(self, event_type, tool_name=None, preview=None, args=None, **kwargs):
+            result = original(self, event_type, tool_name, preview, args, **kwargs)
+            if event_type == 'tool.completed':
+                report(self, tool_name, kwargs)
+            return result
+
+        progress._native_container_package = __package__
+        GatewayTurnProgressMixin.progress_callback = progress
     from . import background_completion
     background_completion.install()

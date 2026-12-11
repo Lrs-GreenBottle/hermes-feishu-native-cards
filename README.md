@@ -16,6 +16,8 @@ Background-process completions handled by the session gateway get their own proc
 
 When the shared session gateway queues multiple messages, each card starts with its own claimed turn. Steering a running turn leaves its existing card in place.
 
+With tool progress enabled, a failed tool call adds a red result line with the tool name and a short explanation when available. The turn itself can still finish normally.
+
 Failed card closes retry on the same CardKit card. After a gateway restart, a saved close request or a matching settled admission lets the adapter complete the close. Running, queued, unresolved, and pending delegated work are skipped. Error and abandoned cards have red status text. Recovery requires a receipt written by this version.
 
 A turn that has no progress text removes its initial placeholder when delivering the final answer. Cancellation cleans an empty placeholder too. A failed initial status publish does not prevent native processing. Ambiguous publish results are not blindly republished by the plugin; the native delivery ledger remains responsible for final recovery.

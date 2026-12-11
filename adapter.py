@@ -62,6 +62,7 @@ class NativeTurnCard(CardPage):
     footer: dict = field(default_factory=footer_settings)
     blocks: dict = field(default_factory=dict)
     transport_owners: set = field(default_factory=set)
+    tool_error_updates: set = field(default_factory=set)
     final_sources: dict = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     answer_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -83,6 +84,10 @@ class NativeTurnCard(CardPage):
 
     def __post_init__(self):
         self.started_at = self.clock()
+        try:
+            self.loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.loop = None
 
     def owns_request(self, event):
         return self.event is event or bool(event.message_id and event.message_id == self.event.message_id
@@ -231,7 +236,7 @@ class NativeTurnCard(CardPage):
         self.extra_pages.clear()
         return True
 
-    async def put(self, content, scope, handle=None):
+    async def put(self, content, scope, handle=None, *, error=False):
         async with self.lock:
             if self.phase != 'running':
                 return SendResult(success=False, error='Native process turn already closed')
@@ -239,7 +244,7 @@ class NativeTurnCard(CardPage):
                 return SendResult(success=False, error='Unknown native process handle')
             try:
                 from agent.redact_phone_policy import redact_for_chat_egress
-                text = redact_for_chat_egress(self.adapter.format_message(content))
+                text = redact_for_chat_egress(content if error else self.adapter.format_message(content))
             except Exception:
                 text = '［原生出站正文无法安全脱敏，已隐藏］'
             # Keep the bundled transport's own plain-text versus Markdown choice.
@@ -250,7 +255,8 @@ class NativeTurnCard(CardPage):
             if handle is None:
                 handle = f'nf_{self.nonce}_{len(self.blocks) + 1}'
                 self.blocks[handle] = {'text': text,
-                    'active': True, 'markdown': markdown, 'element_id': f'native_{len(self.blocks) + 1}'}
+                    'active': True, 'markdown': markdown and not error, 'error': error,
+                    'element_id': f'native_{len(self.blocks) + 1}'}
                 self.needs_sync = True
             else:
                 block = self.blocks[handle]
@@ -282,6 +288,8 @@ class NativeTurnCard(CardPage):
                 block['active'] = False
 
     async def finish(self, status='completed'):
+        from .tool_failures import drain
+        await drain(self)
         if self.process_result is not None:
             return self.process_result
         self.phase = status
