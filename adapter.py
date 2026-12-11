@@ -17,6 +17,7 @@ bundled = feishu_adapter()
 from .cards import MAX_CARD_BYTES, build_card, build_cards
 from .delivery import CardRejected, card_request, send_quoted_answer
 from .native_transport import answer_receipts, bypass, install, purpose, turn
+from .settlement import CLOSE_SETTINGS, CardSettlement, claim
 
 log = logging.getLogger(__name__)
 UPDATE_INTERVAL = .12
@@ -74,6 +75,8 @@ class NativeTurnCard(CardPage):
     extra_pages: list = field(default_factory=list)
     page_budget: int = MAX_CARD_BYTES
     needs_sync: bool = True
+    claim_owner: list | None = None
+    finish_status: str | None = None
     elapsed_ms: float = 0
     last_update: float = 0
     nonce: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
@@ -95,12 +98,23 @@ class NativeTurnCard(CardPage):
     def pages(self):
         return [self, *self.extra_pages]
 
+    def checkpoint(self, page, **changes):
+        journal = getattr(self.adapter, '_card_settlement', None)
+        if journal is not None:
+            journal.checkpoint(self, page, **changes)
+
+    def forget(self, page):
+        journal = getattr(self.adapter, '_card_settlement', None)
+        if journal is not None:
+            journal.forget(page.card_id)
+
     async def request(self, method, path, body, *, sequenced=False, page=None):
         page = page or self
         for attempt in range(len(RATE_LIMIT_DELAYS) + 1):
             payload = dict(body)
             if sequenced:
                 page.sequence += 1
+                self.checkpoint(page)
                 payload.update(sequence=page.sequence, uuid=str(uuid.uuid4()))
             try:
                 return await card_request(self.adapter, method, path, payload)
@@ -128,6 +142,7 @@ class NativeTurnCard(CardPage):
             # An IM rejection leaves the CardKit object alive, with the previous body.
             await self._flush_page(payload, page)
         content = json.dumps({'type': 'card', 'data': {'card_id': page.card_id}})
+        self.checkpoint(page, payload=payload)
         page.uncertain_send = True
         response = await self.adapter._send_raw_message(chat_id=self.event.source.chat_id,
             msg_type='interactive', payload=content, reply_to=None,
@@ -135,11 +150,13 @@ class NativeTurnCard(CardPage):
         result = self.adapter._finalize_send_result(response, 'Card send failed')
         if not result.success:
             page.uncertain_send = False
+            self.forget(page)
             raise CardRejected(getattr(response, 'code', -1))
         if not result.message_id:
             raise RuntimeError('Process send acknowledged without a message receipt')
         page.uncertain_send = False
         page.message_id = result.message_id
+        self.checkpoint(page)
         self.last_update = self.clock()
         log.info('Native outgoing process card created')
 
@@ -151,12 +168,13 @@ class NativeTurnCard(CardPage):
         await self.operation('PUT', '', page=page, card={'type': 'card_json',
             'data': payload})
         page.last_payload = payload
+        self.checkpoint(page, payload=payload)
         self.last_update = self.clock()
 
     async def _close_page(self, page):
         if not page.stream_closed:
             await self.operation('PATCH', '/settings', page=page,
-                                 settings=json.dumps({'config': {'streaming_mode': False}}))
+                                 settings=CLOSE_SETTINGS)
             page.stream_closed = True
 
     async def flush_live(self):
@@ -193,6 +211,7 @@ class NativeTurnCard(CardPage):
                 raise RuntimeError('Continuation publish outcome unknown; cannot confirm removal')
             if page.message_id and not await self.adapter.delete_message(self.event.source.chat_id, page.message_id):
                 raise RuntimeError('Continuation card deletion failed')
+            self.forget(page)
             self.extra_pages.pop()
 
     async def clear_empty_pages(self):
@@ -202,8 +221,12 @@ class NativeTurnCard(CardPage):
                 continue
             await self._close_page(page)
             await self._flush_page(payload, page)
-            if page.uncertain_send or not await self.adapter.delete_message(self.event.source.chat_id, page.message_id):
+            if page.uncertain_send:
+                self.forget(page)  # CardKit closed it; there is no IM receipt to recall.
                 return False
+            if not await self.adapter.delete_message(self.event.source.chat_id, page.message_id):
+                return False
+            self.forget(page)
             page.message_id = page.card_id = None
         self.extra_pages.clear()
         return True
@@ -265,6 +288,7 @@ class NativeTurnCard(CardPage):
         async with self.lock:
             if self.process_result is not None:
                 return self.process_result
+            self.finish_status = status
             if not self.stream_closed:
                 self.elapsed_ms = max(0, (self.clock() - self.started_at) * 1000)
             visible = any(b['active'] for b in self.blocks.values())
@@ -272,13 +296,17 @@ class NativeTurnCard(CardPage):
             if not published and not visible:
                 self.process_result = SendResult(success=True, raw_response={'process_only': True, 'empty': True})
                 return self.process_result
-            if visible:
+            for page in self.pages():
+                self.checkpoint(page, status=status)
+            if visible or (published and status in ('error', 'abandoned')):
                 await self.flush_live()
             else:
                 if not await self.clear_empty_pages():
                     return SendResult(success=False, message_id=self.message_id,
                                       error='Empty process card deletion failed', raw_response={'process_only': True})
             uncertain = any(page.uncertain_send for page in self.pages())
+            for page in self.pages():
+                self.forget(page)
             self.process_result = SendResult(success=not uncertain, message_id=self.message_id,
                 error='Process publish outcome unknown' if uncertain else None,
                 raw_response={'process_only': True, 'publish_uncertain': uncertain})
@@ -292,8 +320,23 @@ class CardFeishuAdapter(bundled.FeishuAdapter):
         install()  # purpose annotations only; no native config/producer is suppressed
         connected = await super().connect(is_reconnect=is_reconnect)
         if connected:
-            log.info('Native-outgoing Feishu adapter connected (local v0.7; transport aggregation; release 0.7; immediate-status)')
+            if getattr(self, '_card_settlement_task', None) is None:
+                try:
+                    if getattr(self, '_card_settlement', None) is None:
+                        self._card_settlement = CardSettlement(self, self._dedup_state_path.parent, self._app_id)
+                    self._card_settlement_task = asyncio.create_task(self._card_settlement.run())
+                except OSError as exc:
+                    log.warning('Feishu process card recovery unavailable (%s)', type(exc).__name__)
+            log.info('Native-outgoing Feishu adapter connected (v1.0.0; recoverable close; transport aggregation)')
         return connected
+
+    async def disconnect(self):
+        worker = getattr(self, '_card_settlement_task', None)
+        if worker is not None:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            self._card_settlement_task = None
+        await super().disconnect()
 
     def _new_turn_card(self, event, session_key):
         with self._media_delivery_scope(event.source):
@@ -320,15 +363,21 @@ class CardFeishuAdapter(bundled.FeishuAdapter):
                 cards.pop(key)
 
     async def _publish_process_status(self, state, event):
-        with self._media_delivery_scope(event.source):
-            show_status = process_display_enabled()
-        if show_status:
+        try:
+            owner = claim.get()
+            if owner is not None and state.claim_owner != owner:
+                state.claim_owner = owner
+                for page in state.pages():
+                    state.checkpoint(page)
+            with self._media_delivery_scope(event.source):
+                show_status = process_display_enabled()
+            if not show_status:
+                return
             async with state.lock:
                 if not state.card_id and not state.uncertain_send:
-                    try:
-                        await state.flush_live()
-                    except Exception as exc:
-                        log.warning('Initial process card unavailable (%s); native processing continues', type(exc).__name__)
+                    await state.flush_live()
+        except Exception as exc:
+            log.warning('Initial process card unavailable (%s); native processing continues', type(exc).__name__)
 
     async def on_processing_start(self, event):
         previous = turn.get()
@@ -345,9 +394,13 @@ class CardFeishuAdapter(bundled.FeishuAdapter):
                     turn.set(self._new_turn_card(event, resolver(event.source)))
                 except Exception as exc:
                     log.warning('Queued process card ownership unresolved (%s)', type(exc).__name__)
-            if previous is not None and previous.process_result is None:
+            if (previous is not None and previous.process_result is None
+                    and (previous.phase != 'running' or previous.claim_owner is None)):
                 try:
-                    await previous.finish(status='cancelled' if previous.phase == 'running' else previous.phase)
+                    status = previous.phase
+                    if status == 'running':
+                        status = 'abandoned' if any(page.card_id for page in previous.pages()) else 'cancelled'
+                    await previous.finish(status=status)
                 except Exception as exc:
                     log.warning('Previous process card close failed (%s)', type(exc).__name__)
         state = turn.get()

@@ -14,6 +14,8 @@ class CardTooLarge(RuntimeError):
 
 MAX_CARD_BYTES = 28000  # headroom below the platform's recommended 30 KB per card
 MAX_ELEMENTS = 176
+STATUS_TEXT = {'completed': '已完成', 'cancelled': '已停止', 'error': '执行出错',
+               'abandoned': '旧过程卡已遗弃'}
 
 
 def duration(ms):
@@ -23,16 +25,22 @@ def duration(ms):
     return f'{seconds:.1f} 秒' if seconds < 60 else f'{math.floor(seconds / 60)} 分 {math.floor(seconds % 60)} 秒'
 
 
+def card_title(status, elapsed_ms, page=0):
+    done = status != 'running'
+    label = '用时 ' + duration(elapsed_ms) if done else '思考中'
+    if done and status != 'completed':
+        label = STATUS_TEXT.get(status, '过程显示受限') + ' · ' + label
+    if page:
+        label += f' · 续卡 {page + 1}'
+    return {'tag': 'plain_text', 'content': label, 'text_size': 'notation',
+            'text_color': 'red' if status in ('error', 'abandoned') else 'grey',
+            'i18n_content': {'zh_cn': label, 'en_us': label}}
+
+
 def _card(state, content, status=None, page=0):
     status = status or state.phase
     done = status != 'running'
-    label = '用时 ' + duration(state.elapsed_ms) if done else '思考中'
-    if done and status != 'completed':
-        label = {'cancelled': '已停止', 'error': '执行出错'}.get(status, '过程显示受限') + ' · ' + label
-    if page:
-        label += f' · 续卡 {page + 1}'
-    title = {'tag': 'plain_text', 'content': label, 'text_color': 'grey', 'text_size': 'notation',
-                 'i18n_content': {'zh_cn': label, 'en_us': label}}
+    title = card_title(status, state.elapsed_ms, page)
     panel = {'tag': 'collapsible_panel', 'expanded': not done,
                  'header': {'title': title, 'vertical_align': 'center', 'icon_position': 'right',
                             'icon_expanded_angle': -180, 'icon': {'tag': 'standard_icon', 'color': 'grey',
@@ -45,10 +53,10 @@ def _card(state, content, status=None, page=0):
                              'img_key': 'img_v3_02vb_496bec09-4b43-4773-ad6b-0cdd103cd2bg',
                              'size': '16px 16px'}, 'element_id': 'loading_icon'})
     elif state.footer.get('status'):
-        elements.append({'tag': 'markdown', 'content': {'completed': '已完成', 'cancelled': '已停止',
-                             'error': '执行出错'}.get(status, '过程显示受限'), 'text_size': 'notation'})
+        elements.append({'tag': 'markdown', 'content': STATUS_TEXT.get(status, '过程显示受限'),
+                         'text_size': 'notation'})
     return {'schema': '2.0', 'config': {'update_multi': True, 'streaming_mode': not done,
-                'locales': ['zh_cn', 'en_us'], 'summary': {'content': label}}, 'body': {'elements': elements}}
+                'locales': ['zh_cn', 'en_us'], 'summary': {'content': title['content']}}, 'body': {'elements': elements}}
 
 
 def _size(value):

@@ -4,6 +4,7 @@ from functools import wraps
 import json
 
 from .native_transport import _wrapped_here, turn
+from .settlement import claim, claim_owner
 
 
 def _is_completion(raw):
@@ -52,6 +53,7 @@ def install():
         native = not event.internal and event.message_id and 'native_text_v1' in row['payload']
         adapter = authority.runner._adapter_for_source(event.source) if native else None
         owns_claim = isinstance(adapter, CardFeishuAdapter)
+        claim_token = claim.set(claim_owner(authority, row))
         try:
             if owns_claim:
                 # A FIFO task's context may belong to another message that woke it.
@@ -66,6 +68,7 @@ def install():
             async with producer_turn(authority, row, event, captured):
                 yield
         finally:
+            claim.reset(claim_token)
             # A later FIFO turn must not inherit this card. Settlement closes it via the event.
             if owns_claim or hasattr(event, '_feishu_background_card'):
                 turn.reset(token)

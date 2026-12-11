@@ -1,6 +1,6 @@
 # Hermes Feishu Native Cards
 
-Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **0.7**.
+Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **1.0.0**.
 
 **This is an independent, version-coupled adapter experiment, not an official Hermes plugin or an approved Marketplace entry.** It wraps private Hermes transport methods at runtime. That conflicts with the current catalog's [no-core-override rule](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission). The project is published as a reference implementation while requesting a supported upstream transport extension point.
 
@@ -16,14 +16,16 @@ Background-process completions handled by the session gateway get their own proc
 
 When the shared session gateway queues multiple messages, each card starts with its own claimed turn. Steering a running turn leaves its existing card in place.
 
+Failed card closes retry on the same CardKit card. After a gateway restart, a saved close request or a matching settled admission lets the adapter complete the close. Running, queued, unresolved, and pending delegated work are skipped. Error and abandoned cards have red status text. Recovery requires a receipt written by this version.
+
 A turn that has no progress text removes its initial placeholder when delivering the final answer. Cancellation cleans an empty placeholder too. A failed initial status publish does not prevent native processing. Ambiguous publish results are not blindly republished by the plugin; the native delivery ledger remains responsible for final recovery.
 
 The adapter does not generate reasoning, summarize tools, translate messages, add prompts, or call a model. It aggregates what Hermes already decided to expose. Unknown message purposes, approvals, commands and media retain the bundled paths. All process surfaces off means no initial process card.
 
 ## Compatibility and limitations
 
-- The original 0.7 release was tested on Hermes `v0.23.3` with bundled Feishu. The background completion update was tested on `v0.23.6`, and the queued and steered turn tests were verified on `v1.0.0` with the official Feishu plugin and simulated transport.
-- This published 0.7 snapshot is scoped to the **default profile**. Locally customized named-profile copies are not included. Do not install this snapshot into another profile expecting automatic support.
+- Version 1.0.0 was tested on Hermes `v1.0.0` with the official Feishu plugin and simulated CardKit transport. The original 0.7 release was tested on Hermes `v0.23.3`.
+- This published version supports the **default profile**. Locally customized named-profile copies are distributed separately.
 - It registers the Feishu platform factory using the bundled registration metadata, subclasses the bundled adapter, and wraps private `GatewayStreamConsumer` / `GatewayTurnProgressMixin` methods. It does not edit Hermes files on disk, but it does change their in-process method bindings.
 - Both `thinking_progress` and `interim_assistant_messages` may surface similar text in some provider paths. This adapter preserves independent native messages rather than guessing that similar text is a duplicate. For commentary-only progress, use the configuration below.
 - Enabling `thinking_progress` does not guarantee a model will supply a reasoning event. `show_reasoning` may instead prepend the last reasoning block to the final answer; it is not a separate live-card source.
@@ -67,6 +69,7 @@ To stop using the override, disable this plugin using Hermes's plugin management
 
 - **Network:** Feishu CardKit entity create/update/settings calls; native Feishu messaging/reply/edit/delete and reaction calls. Host/domain selection and authentication are inherited from the bundled adapter. No telemetry or extra model requests.
 - **Reads:** Hermes configuration via `load_config_readonly`, the profile-scoped `HERMES_TOOL_PROGRESS_MODE` via `get_secret`, and native messages already destined for the channel.
+- **Recovery state:** Private files under the profile's `state/feishu-process-cards/` directory retain card IDs, sequence numbers and the last confirmed card payload until settlement.
 - **Memory:** Per-turn process text, card IDs/sequences and delivery receipts; no separate persistent conversation archive is created by this plugin.
 - **Writes:** Feishu card/message changes and the existing Hermes native final-delivery ledger. Diagnostic messages go through Hermes logging.
 - **No direct credential-store reads:** The plugin does not open `.env`, `auth.json`, browser data, or a keychain. Credentials remain in the bundled transport.
@@ -94,7 +97,7 @@ A supported post-policy, post-format outgoing-message transport boundary would l
 
 ## 中文说明
 
-这是飞书过程卡的独立实验实现，不是 Hermes 官方插件，也尚不符合官方目录禁止运行时包装核心方法的收录要求。版本 0.7 先显示处理状态卡，原生进度到达后更新同一卡片，结束折叠，最终答复独立引用。卡片不会生成模型没有提供的思考。当前公开快照只支持默认 profile；本机定制配置、账号、聊天记录和实际消息收据不会公开。运行源码、离线测试和第三方许可说明均包含在仓库中。
+这是飞书过程卡的独立实验实现。1.0.0 给已发出的过程卡保存收尾记录，关闭失败时自动重试，网关重启后按已结束的回合记录补关。执行出错或已遗弃的卡片使用红色状态文字。最终答复仍独立发送。公开版支持默认 profile。
 
 ## License
 
