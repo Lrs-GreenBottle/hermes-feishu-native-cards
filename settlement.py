@@ -104,6 +104,17 @@ class CardSettlement:
                 self.records.pop(card_id, None)
                 self.live.pop(card_id, None)
 
+    def delegations_finished(self, identities):
+        """A claimed continuation proves which old, detached delegation cards may close."""
+        with self.lock:
+            for card_id, record in self.records.items():
+                if card_id in self.live or not record['pending']:
+                    continue
+                remaining = sorted(set(record['pending']).difference(identities))
+                if remaining != record['pending']:
+                    self.save(card_id, {**record, 'pending': remaining,
+                                        'status': record['status'] if remaining else 'abandoned'})
+
     async def restore(self, card_id, record, status):
         payload = closed_payload(record['payload'], status)
         operations = (

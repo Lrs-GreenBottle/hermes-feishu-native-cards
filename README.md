@@ -1,6 +1,6 @@
 # Hermes Feishu Native Cards
 
-Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **1.0.0**.
+Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **1.0.1**.
 
 **This is an independent, version-coupled adapter experiment, not an official Hermes plugin or an approved Marketplace entry.** It wraps private Hermes transport methods at runtime. That conflicts with the current catalog's [no-core-override rule](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission). The project is published as a reference implementation while requesting a supported upstream transport extension point.
 
@@ -12,9 +12,9 @@ Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **1.0.0
 4. At completion, close streaming and collapse the process cards, showing elapsed time.
 5. Send the final answer separately, quoting the triggering message. Corrections keep confirmed message receipts, update changed chunks, and remove obsolete tail chunks.
 
-Background-process completions handled by the session gateway get their own process card. Their final answer is delivered separately without a quote when there is no triggering chat message for that turn.
+Independent background completions handled by the session gateway get their own process card. Their final answer is delivered separately without a quote when there is no triggering chat message for that turn.
 
-When the shared session gateway queues multiple messages, each card starts with its own claimed turn. Steering a running turn leaves its existing card in place.
+Each queued request keeps its own progress card and reply quote. Steering that reaches the running model stays on the current card. A late Feishu follow-up retains its original message ID and starts its own turn. Background delegation progress stays with the initiating card until its completion arrives.
 
 In a direct chat, a merged forward and a direct text reply from the same sender can share one turn while the forward is still pending. The adapter holds the forward for a 2.5-second pairing window and reads the forwarded messages into its context. A successful pair uses one process-card sequence and one final reply, anchored to the instruction. If the forward has already started, the direct reply can still read its context. Ordinary messages and image-plus-text follow native batching.
 
@@ -28,7 +28,7 @@ The adapter does not generate reasoning, summarize tools, translate messages, ad
 
 ## Compatibility and limitations
 
-- Version 1.0.0 was tested on Hermes `v1.0.0` with the official Feishu plugin and simulated CardKit transport. The original 0.7 release was tested on Hermes `v0.23.3`.
+- Version 1.0.1 was tested on Hermes `v1.0.0` and `v1.1.1` with simulated CardKit transport, including official Feishu plugin `2.1.3` on Hermes `v1.1.1`. The original 0.7 release was tested on Hermes `v0.23.3`.
 - This published version supports the **default profile**. Locally customized named-profile copies are distributed separately.
 - It registers the Feishu platform factory using the bundled registration metadata, subclasses the bundled adapter, and wraps private `GatewayStreamConsumer` / `GatewayTurnProgressMixin` methods. It does not edit Hermes files on disk, but it does change their in-process method bindings.
 - Both `thinking_progress` and `interim_assistant_messages` may surface similar text in some provider paths. This adapter preserves independent native messages rather than guessing that similar text is a duplicate. For commentary-only progress, use the configuration below.
@@ -91,7 +91,7 @@ hermes plugins validate . --json
 
 `doctor` import/registration checks passing does **not** mean catalog eligibility. Catalog validation is expected to flag runtime core overrides and private interfaces; this is disclosed rather than suppressed.
 
-The source snapshot has 143 offline regression tests, including real native consumer/ledger interfaces with mocked network, 320 deterministic state transitions, long UTF-8 text and code fences, partial failures, unknown publish results, redirect/thread ownership, cancellation and initial status timing. An assertion-based test checks the initial card exists before the first process body and that later progress uses the same message ID.
+The source snapshot has 232 offline regression tests, including real native consumer/ledger interfaces with mocked network, 320 deterministic state transitions, long UTF-8 text and code fences, partial failures, unknown publish results, redirect/thread ownership, cancellation and initial status timing. An assertion-based test checks the initial card exists before the first process body and that later progress uses the same message ID.
 
 Local real-API checks additionally confirmed an initial status without model output, updating the same card, closing/folding and a separately quoted final correction. These checks were scripted, not a new real-model benchmark. No private screenshots, chat transcripts, credentials or live API receipts are committed. Neither universal model-token savings nor a fixed first-card latency is claimed.
 
@@ -101,7 +101,7 @@ A supported post-policy, post-format outgoing-message transport boundary would l
 
 ## 中文说明
 
-这是飞书过程卡的独立实验实现。1.0.0 给已发出的过程卡保存收尾记录，关闭失败时自动重试，网关重启后按已结束的回合记录补关。执行出错或已遗弃的卡片使用红色状态文字。最终答复仍独立发送。私聊里，同一发送者在合并转发等待期间直接引用它补充说明，读取转发成功后只执行一个回合，过程卡归在同一回合，最终答复引用说明。终端工具仅返回非零退出码时不额外标红，有明确错误时仍在原卡标红。公开版支持默认 profile。
+这是飞书过程卡的独立实验实现。1.0.1 适配 Hermes v1.1.1 的委派和最终投递接口。来不及进入当前轮的追问保留原始消息，下一轮独立开卡并引用对应消息。1.0.0 给已发出的过程卡保存收尾记录，关闭失败时自动重试，网关重启后按已结束的回合记录补关。执行出错或已遗弃的卡片使用红色状态文字。最终答复仍独立发送。私聊里，同一发送者在合并转发等待期间直接引用它补充说明，读取转发成功后只执行一个回合，过程卡归在同一回合，最终答复引用说明。终端工具仅返回非零退出码时不额外标红，有明确错误时仍在原卡标红。公开版支持默认 profile。
 
 ## License
 

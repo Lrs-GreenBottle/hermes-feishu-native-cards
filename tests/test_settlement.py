@@ -101,6 +101,26 @@ class Settlement(unittest.IsolatedAsyncioTestCase):
         self.assertIn('已遗弃', title['content'])
         self.adapter._send_raw_message.assert_not_awaited()
 
+    async def test_recovered_delegation_waits_until_every_claimed_completion_arrives(self):
+        card = 'delegated'
+        self.journal.save(card, {
+            'card_id': card, 'message_id': 'om_delegate', 'sequence': 3, 'owner': self.state.claim_owner,
+            'pending': ['first', 'second'], 'payload': json.dumps(c.build_card(self.state)), 'status': None,
+        })
+        restored = s.CardSettlement(self.adapter, self.home, 'fixture')
+        request = AsyncMock(side_effect=self.request)
+        with patch.object(s, 'card_request', request):
+            restored.delegations_finished(['foreign', 'first'])
+            await restored.reconcile()
+            request.assert_not_awaited()
+            self.assertEqual(restored.records[card]['pending'], ['second'])
+            restored.delegations_finished(['second'])
+            await restored.reconcile()
+        self.assertEqual(restored.records, {})
+        title = json.loads(self.ops[-1][2]['card']['data'])['body']['elements'][0]['header']['title']
+        self.assertEqual(title['text_color'], 'red')
+        self.assertIn('遗弃', title['content'])
+
     async def test_recovery_retries_unknown_ack_with_a_higher_sequence(self):
         with patch.object(a, 'card_request', self.request), patch.object(a, 'UPDATE_INTERVAL', 0):
             await self.state.put('progress', n.Purpose('process', 1))

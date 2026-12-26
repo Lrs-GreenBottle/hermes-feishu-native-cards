@@ -168,6 +168,7 @@ class Audit(unittest.IsolatedAsyncioTestCase):
         from gateway.platforms.event import MessageEvent
         from gateway.run_turn_followup_ack import _run_followup_processing_hook
         root, adapter, first, _, req = self.fixture()
+        first._feishu_claim_card = root
         adapter.platform = first.source.platform
         second = MessageEvent(text='second queued request', source=first.source, message_id='om_followup_second')
         adapter.gateway_runner = NS(_session_key_for_source=lambda source: 'followup_session')
@@ -230,6 +231,49 @@ class Audit(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(n.turn.get().event, second)
         finally:
             n.turn.reset(token)
+
+    async def test_native_waiter_does_not_edit_the_openers_reply_for_a_followup(self):
+        from types import SimpleNamespace
+        from gateway import session_ingress
+        from gateway.platforms.base import _reply_anchor_for_event
+        from gateway.platforms.event import MessageEvent
+        from gateway.run_turn import GatewayTurnMixin
+
+        root, adapter, opener, _, _ = self.fixture()
+        opener._feishu_claim_card = root
+        self.real_ledger(adapter)
+        adapter._send_with_retry.side_effect = [
+            SendResult(success=True, message_id='om_first_answer'),
+            SendResult(success=True, message_id='om_followup_answer'),
+        ]
+        await d.send_quoted_answer(root, adapter, opener, 'first answer', None)
+        executed = MessageEvent(text=opener.text, source=opener.source, message_id=opener.message_id)
+        pending = MessageEvent(text='followup', source=opener.source, message_id='om_followup')
+        followup = a.NativeTurnCard(adapter, pending, footer={'status': False})
+
+        async def native_handler(self, event, source, _quick_key, run_generation):
+            event.ledger_message_id = pending.message_id
+            n.turn.set(followup)
+            return 'followup answer'
+
+        with patch.object(GatewayTurnMixin, '_handle_message_with_agent', native_handler):
+            n.install()
+            token = n.turn.set(root)
+            try:
+                answer = await GatewayTurnMixin()._handle_message_with_agent(executed, opener.source, 'session', 1)
+                await session_ingress._hand_over_turn_marker(
+                    SimpleNamespace(marker_adopters={'row': opener}), 'row', executed)
+            finally:
+                n.turn.reset(token)
+        with patch.object(adapter, 'edit_message', new_callable=AsyncMock) as edit:
+            result, _ = await adapter.send_final_ledgered(opener, 'session', answer, None,
+                                                          reply_to=_reply_anchor_for_event(opener))
+            edit.assert_not_awaited()
+        self.assertEqual(root.final_content, 'first answer')
+        self.assertEqual(followup.final_content, 'followup answer')
+        self.assertEqual(opener.ledger_message_id, pending.message_id)
+        self.assertEqual(result.message_id, 'om_followup_answer')
+        self.assertEqual(adapter._send_with_retry.call_args.kwargs['reply_to'], pending.message_id)
 
     async def test_native_empty_card_delete_failure_can_retry(self):
         state, adapter, event, _, req = self.fixture()

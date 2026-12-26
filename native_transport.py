@@ -5,6 +5,7 @@ TOKEN previews are not process messages: wait for the native segment/final marke
 then deliver the native complete message. Never acknowledge a buffered preview as
 visible content. Existing process messages still update the live card immediately.
 """
+import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -108,6 +109,14 @@ def _wrap_sync(cls, name):
         state = turn.get() if name == '_send_status_text' else _state_for(self)
         if state is None:
             return original(self, *args, **kwargs)
+        metadata = kwargs.get('metadata', args[1] if len(args) > 1 else None) if name == '_send_status_text' else None
+        if isinstance(metadata, dict) and metadata.get('_interim_send') is True:
+            # This native status lane marks independent notices, not commentary, as interim sends.
+            token = bypass.set(True)
+            try:
+                return original(self, *args, **kwargs)
+            finally:
+                bypass.reset(token)
         if name == 'finish':
             final = kwargs.get('final_text', args[0] if args else None)
             if final is not None:
@@ -147,20 +156,47 @@ def _wrap_receipt(cls, name):
     def wrapped(self, text):
         state = _state_for(self)
         if state is not None and id(self) in state.transport_owners:
-            # A confirmed PROCESS card update cannot satisfy a separate FINAL
-            # obligation. Only a real independently quoted final has that receipt.
-            result = state.final_result
+            # A confirmed pending-task response settles only this model round. resume()
+            # clears that receipt before a completed task can owe its independent final.
+            result = state.pending_response if state.pending else state.final_result
+            content = state.pending_response_text if state.pending else state.final_content
             return bool(result is not None and result.success
-                        and self._display_payload(state.final_content) == self._display_payload(text))
+                        and self._display_payload(content) == self._display_payload(text))
         return original(self, text)
 
     wrapped._native_container_package = __package__
     setattr(cls, name, wrapped)
 
 
+_RECALL_STATUS = re.compile(r'🧠 [^\n]+ — recalled (?:[0-9]+ memor(?:y|ies)|relevant memory)')
+
+
+def _wrap_recall_status(gateway_run):
+    original = gateway_run._send_or_update_status_coro
+    if _wrapped_here(original):
+        return
+
+    @wraps(original)
+    async def wrapped(adapter, chat_id, status_key, content, metadata):
+        state = turn.get()
+        if (state is not None and state.adapter is adapter and state.phase == 'running'
+                and not bypass.get() and str(chat_id) == str(state.event.source.chat_id)
+                and (metadata or {}).get('thread_id') == state.event.source.thread_id
+                and (status_key == 'lifecycle' or status_key.endswith(':lifecycle'))
+                and _RECALL_STATUS.fullmatch(content)):
+            return await state.put(content, Purpose('process', id(state)))
+        return await original(adapter, chat_id, status_key, content, metadata)
+
+    wrapped._native_container_package = __package__
+    gateway_run._send_or_update_status_coro = wrapped
+
+
 def install():
+    from . import delegation, followup
+    delegation.validate()
     # Lazy: register() must not import GatewayRunner while the importing main
     # thread is waiting for plugin discovery's worker (cold-start deadlock).
+    from gateway import run as gateway_run
     from gateway.run_turn_progress import GatewayTurnProgressMixin
     from gateway.stream_consumer import GatewayStreamConsumer
 
@@ -195,18 +231,6 @@ def install():
         _wrap_sync(cls, name)
     for name in receipts:
         _wrap_receipt(GatewayStreamConsumer, name)
-    original = GatewayTurnProgressMixin.progress_callback
-    if not _wrapped_here(original):
-        from .tool_failures import report
-
-        @wraps(original)
-        def progress(self, event_type, tool_name=None, preview=None, args=None, **kwargs):
-            result = original(self, event_type, tool_name, preview, args, **kwargs)
-            if event_type == 'tool.completed':
-                report(self, tool_name, kwargs)
-            return result
-
-        progress._native_container_package = __package__
-        GatewayTurnProgressMixin.progress_callback = progress
-    from . import background_completion
-    background_completion.install()
+    _wrap_recall_status(gateway_run)
+    delegation.install()
+    followup.install()

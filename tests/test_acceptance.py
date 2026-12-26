@@ -26,8 +26,9 @@ from gateway.session import SessionSource
 from gateway.config import Platform
 from gateway.platform_registry import PlatformEntry, platform_registry
 
-pkg.register(NS(profile_name='default',
-                register_platform=lambda **kwargs: platform_registry.register(PlatformEntry(**kwargs))))
+from_fixtures = NS(profile_name='default',
+    register_platform=lambda **kwargs: platform_registry.register(PlatformEntry(**kwargs)))
+pkg.register(from_fixtures)
 from gateway.run_turn_progress import GatewayTurnProgressMixin
 from gateway.stream_consumer import GatewayStreamConsumer
 
@@ -140,6 +141,38 @@ class Acceptance(unittest.IsolatedAsyncioTestCase):
         adapter._send_with_retry.assert_awaited_once_with(chat_id='oc_fixture', content='FINAL ANSWER',
             reply_to='om_fixture_request', metadata={'native': True})
         self.assertNotIn('FINAL ANSWER', json.dumps(c.build_card(state)))
+
+    async def test_group_final_quotes_and_mentions_sender_in_the_same_message(self):
+        state, adapter, event, _, _ = self.fixture()
+        event.source.chat_type = 'group'
+        event.source.user_id = 'ou_original'
+        event.user_id = 'ou_requester'
+        body = '**完成**'
+        result = await d.send_quoted_answer(state, adapter, event, body, None)
+        self.assertTrue(result.success)
+        adapter._send_with_retry.assert_awaited_once_with(chat_id='oc_fixture',
+            content='<at user_id="ou_requester"></at> **完成**',
+            reply_to='om_fixture_request', metadata=None)
+        self.assertEqual(state.final_content, body)
+        msg_type, payload = adapter._build_outbound_payload(
+            adapter._send_with_retry.await_args.kwargs['content'])
+        self.assertEqual(msg_type, 'post')
+        self.assertIn('<at user_id="ou_requester"></at>', json.loads(payload)['zh_cn']['content'][0][0]['text'])
+
+    async def test_group_redirect_mentions_the_new_quoted_sender(self):
+        state, adapter, event, _, _ = self.fixture()
+        event.source.chat_type = 'group'
+        event.source.user_id = 'ou_opener'
+        event.reply_anchor_override = event.ledger_message_id = 'om_redirect'
+        adapter._build_get_message_request = lambda message_id: message_id
+        adapter._client = NS(im=NS(v1=NS(message=NS(get=object()))))
+        adapter._run_blocking = AsyncMock(return_value=NS(data=NS(items=[
+            NS(message_id='om_redirect', chat_id='oc_fixture', sender=NS(sender_type='user', id='ou_redirect'))
+        ])))
+        result = await d.send_quoted_answer(state, adapter, event, '完成', None)
+        self.assertTrue(result.success)
+        adapter._send_with_retry.assert_awaited_once_with(chat_id='oc_fixture',
+            content='<at user_id="ou_redirect"></at> 完成', reply_to='om_redirect', metadata=None)
 
     async def test_final_lock_prevents_concurrent_duplicate_answers(self):
         state, adapter, event, _, _ = self.fixture()
@@ -347,7 +380,7 @@ class Acceptance(unittest.IsolatedAsyncioTestCase):
         pkg.register(ctx)  # no register_hook method: any old content hook fails this test
 
     async def test_other_profile_registers_nothing(self):
-        pkg.register(NS(profile_name='other_profile'))
+        pkg.register(NS(profile_name='laicai'))
 
     async def test_install_is_idempotent_and_keeps_original_signatures(self):
         import inspect

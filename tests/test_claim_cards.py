@@ -17,10 +17,10 @@ class ClaimCards(unittest.IsolatedAsyncioTestCase):
     async def test_claim_order_can_differ_from_arrival_and_steer_opens_no_card(self):
         n.install()
         _, adapter, opener, _, request = fixtures.Acceptance.fixture(self)
-        route = 'agent:main:feishu:dm:oc_fixture'
-        instruction = replace(opener, text='List the quantities', message_id='om_instruction',
+        route = 'agent:cfo:feishu:dm:oc_fixture'
+        instruction = replace(opener, text='列个数量清单', message_id='om_instruction',
                               reply_to_message_id=opener.message_id)
-        steer = replace(opener, text='Sort by quantity', message_id='om_steer')
+        steer = replace(opener, text='按数量排序', message_id='om_steer')
         authority = NS(runner=NS(_adapter_for_source=lambda source: adapter))
         adapter.gateway_runner = NS(session_authority=authority, _session_key_for_source=lambda source: route)
         adapter._media_delivery_scope = lambda source: nullcontext()

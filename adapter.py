@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from gateway.platforms.base import SendResult, _thread_metadata_for_event
+from inspect import signature
 from gateway.platforms.base_delivery_ledger import ledger_bracket
 from gateway.platforms.event import ProcessingOutcome
 from gateway.warning_notifications import diagnostic_wake_muted
@@ -16,9 +17,9 @@ bundled = feishu_adapter()
 
 from .cards import MAX_CARD_BYTES, build_card, build_cards
 from .delivery import CardRejected, card_request, send_quoted_answer
-from .forward_quote import ForwardQuoteMixin
 from .native_transport import answer_receipts, bypass, install, purpose, turn
 from .settlement import CLOSE_SETTINGS, CardSettlement, claim
+from .forward_quote import ForwardQuoteMixin
 
 log = logging.getLogger(__name__)
 UPDATE_INTERVAL = .12
@@ -71,10 +72,24 @@ class NativeTurnCard(CardPage):
     process_result: object = None
     final_result: object = None
     final_content: str = ''
+    pending_response: object = None
+    pending_response_text: str = ''
     final_chunks: list | None = None
     final_request_id: str | None = None
     final_uncertain: bool = False
     extra_pages: list = field(default_factory=list)
+    pending: dict = field(default_factory=dict)
+    child_last_tool: dict = field(default_factory=dict)
+    child_targets: dict = field(default_factory=dict)
+    child_comments: dict = field(default_factory=dict)
+    child_units: dict = field(default_factory=dict)
+    child_workers: dict = field(default_factory=dict)
+    prompted: set = field(default_factory=set)
+    child_process_groups: dict = field(default_factory=dict)
+    delegation_updates: set = field(default_factory=set)
+    loop: object = None
+    resume_quote: str | None = None
+    resume_sender: str | None = None
     page_budget: int = MAX_CARD_BYTES
     needs_sync: bool = True
     claim_owner: list | None = None
@@ -88,7 +103,7 @@ class NativeTurnCard(CardPage):
         try:
             self.loop = asyncio.get_running_loop()
         except RuntimeError:
-            self.loop = None
+            pass
 
     def owns_request(self, event):
         return self.event is event or bool(event.message_id and event.message_id == self.event.message_id
@@ -99,7 +114,7 @@ class NativeTurnCard(CardPage):
         # Core confirms a redirect by updating BOTH the reply override and ledger identity.
         # A queued chain's ledger id alone must not transfer the opener's ownership.
         redirected = getattr(self.event, 'reply_anchor_override', None) is not None
-        return (getattr(self.event, 'ledger_message_id', None) if redirected else None) or self.event.message_id
+        return (getattr(self.event, 'ledger_message_id', None) if redirected else None) or self.resume_quote or (None if getattr(self.event, 'internal', False) else self.event.message_id)
 
     def pages(self):
         return [self, *self.extra_pages]
@@ -237,17 +252,21 @@ class NativeTurnCard(CardPage):
         self.extra_pages.clear()
         return True
 
-    async def put(self, content, scope, handle=None, *, error=False):
+    async def put(self, content, scope, handle=None, *, title=None, plain=False, group=None, error=False):
         async with self.lock:
+            if group is not None:
+                handle = self.child_process_groups.get(group)
             if self.phase != 'running':
                 return SendResult(success=False, error='Native process turn already closed')
             if handle is not None and handle not in self.blocks:
                 return SendResult(success=False, error='Unknown native process handle')
             try:
                 from agent.redact_phone_policy import redact_for_chat_egress
-                text = redact_for_chat_egress(content if error else self.adapter.format_message(content))
+                text = redact_for_chat_egress(content if plain or error else self.adapter.format_message(content))
             except Exception:
                 text = '［原生出站正文无法安全脱敏，已隐藏］'
+            if group is not None and handle is not None:
+                text = self.blocks[handle]['text'] + '\n' + text
             # Keep the bundled transport's own plain-text versus Markdown choice.
             # A plain native error starting with '1.' must not acquire list formatting.
             markdown = self.adapter._build_outbound_payload(text)[0] == 'post'
@@ -256,8 +275,10 @@ class NativeTurnCard(CardPage):
             if handle is None:
                 handle = f'nf_{self.nonce}_{len(self.blocks) + 1}'
                 self.blocks[handle] = {'text': text,
-                    'active': True, 'markdown': markdown and not error, 'error': error,
-                    'element_id': f'native_{len(self.blocks) + 1}'}
+                    'active': True, 'markdown': False if plain or error else markdown, 'error': error,
+                    'title': title, 'group': group, 'element_id': f'native_{len(self.blocks) + 1}'}
+                if group is not None:
+                    self.child_process_groups[group] = handle
                 self.needs_sync = True
             else:
                 block = self.blocks[handle]
@@ -279,7 +300,8 @@ class NativeTurnCard(CardPage):
                 'card_message_ids': tuple(page.message_id for page in self.pages() if page.message_id)})
 
     def prepare_final(self, text):
-        self.phase = 'completed'  # close admission before waiting for an in-flight API update
+        if not self.pending:
+            self.phase = 'completed'  # async task cards stay open through the verified continuation
         for block in self.blocks.values():
             # Raw stream previews never enter blocks. Hide only an exact copy
             # of the authoritative completed final; preserve other native text.
@@ -289,8 +311,13 @@ class NativeTurnCard(CardPage):
                 block['active'] = False
 
     async def finish(self, status='completed'):
-        from .tool_failures import drain
-        await drain(self)
+        if status == 'completed' and self.pending:
+            return SendResult(success=True, message_id=self.message_id, raw_response={'process_only': True, 'waiting': True})
+        if status == 'completed':
+            from .delegation import drain
+            await drain(self)
+        from .tool_failures import drain as drain_tool_errors
+        await drain_tool_errors(self)
         if self.process_result is not None:
             return self.process_result
         self.phase = status
@@ -324,9 +351,12 @@ class NativeTurnCard(CardPage):
             return self.process_result
 
 
+_LEDGER_ROUTES_REPLY = 'metadata' in signature(ledger_bracket).parameters
+
+
 class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
     async def connect(self, *, is_reconnect=False):
-        install()  # purpose annotations only; no native config/producer is suppressed
+        install()  # native output annotations and async task lifecycle; no producer is suppressed
         connected = await super().connect(is_reconnect=is_reconnect)
         if connected:
             if getattr(self, '_card_settlement_task', None) is None:
@@ -336,7 +366,7 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
                     self._card_settlement_task = asyncio.create_task(self._card_settlement.run())
                 except OSError as exc:
                     log.warning('Feishu process card recovery unavailable (%s)', type(exc).__name__)
-            log.info('Native-outgoing Feishu adapter connected (v1.0.0; recoverable close; transport aggregation; forward quote pairing)')
+            log.info('Native-outgoing Feishu adapter connected (v1.0.1; recoverable close; transport aggregation; immediate-status; group-reply-mention-r8; async-delegation; forward quote pairing)')
         return connected
 
     async def disconnect(self):
@@ -390,20 +420,21 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
 
     async def on_processing_start(self, event):
         previous = turn.get()
-        background = hasattr(event, '_feishu_background_card')
-        claimed = hasattr(event, '_feishu_claim_card')
-        if (previous is None and (background or claimed)) or (previous is not None and not previous.owns_request(event)):
-            # Queued follow-ups and claimed background completions start at this hook
-            # without an adapter task to create their card first.
-            turn.set(None)  # unresolved ownership must never reuse the previous request
+        if previous is None or not previous.owns_request(event):
+            from .delegation import resume
             runner = getattr(self, 'gateway_runner', None)
             resolver = getattr(runner, '_session_key_for_source', None)
+            turn.set(None)  # a failed resolver must not retain another request's owner
             if callable(resolver):
                 try:
-                    turn.set(self._new_turn_card(event, resolver(event.source)))
+                    key = resolver(event.source)
+                    turn.set(resume(self, event, key) or self._new_turn_card(event, key))
                 except Exception as exc:
                     log.warning('Queued process card ownership unresolved (%s)', type(exc).__name__)
-            if (previous is not None and previous.process_result is None
+        if previous is not None and not previous.owns_request(event):
+            # The core drains real queued follow-ups recursively without entering
+            # _process_message_background again. This native lifecycle hook DOES run.
+            if (previous is not turn.get() and not previous.pending and previous.process_result is None
                     and (previous.phase != 'running' or previous.claim_owner is None)):
                 try:
                     status = previous.phase
@@ -414,13 +445,13 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
                     log.warning('Previous process card close failed (%s)', type(exc).__name__)
         state = turn.get()
         if state is not None and state.adapter is self and state.owns_request(event) and state.phase == 'running':
-            if background:
+            if hasattr(event, '_feishu_background_card'):
                 event._feishu_background_card = state
-            if claimed:
+            if hasattr(event, '_feishu_claim_card'):
                 event._feishu_claim_card = state
             if not getattr(event, '_feishu_wait_for_claim', False):
                 await self._publish_process_status(state, event)
-        if not background:
+        if not getattr(event, 'internal', False):
             await super().on_processing_start(event)
 
     def _native_target(self, chat_id):
@@ -449,7 +480,8 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
                 return SendResult(success=False, error='Native reply segment is not complete')
             if scope.lane == 'final':
                 return await self._native_final(state, content, metadata, scope)
-            return await state.put(content, scope)
+            if scope.lane == 'process':
+                return await state.put(content, scope)
         # Clarify/approval, media, other chats/profiles and unknown message purposes
         # remain native. Never classify them by keywords in their text.
         return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
@@ -463,6 +495,8 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
                 return SendResult(success=False, error='Native reply segment is not complete')
             if scope.lane == 'final':
                 return await self._native_final(state, content, metadata, scope)
+            if scope.lane != 'process':
+                return SendResult(success=False, error='Unknown native process edit purpose')
             return await state.put(content, scope, handle=message_id)
         return await super().edit_message(chat_id, message_id, content, finalize=finalize)
 
@@ -491,12 +525,21 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
 
     async def send_final_ledgered(self, event, session_key, text_content, metadata, *,
                                   reply_to, is_ephemeral_response=False) -> tuple[SendResult, object]:
-        state = getattr(event, '_feishu_claim_card', None) or turn.get()
-        inbound = getattr(event, 'ledger_message_id', None) or event.message_id
-        matches = (state is not None and state.adapter is self
-                   and event.source.chat_id == state.event.source.chat_id
-                   and (inbound == state.request_id if inbound else state.event is event))
-        if not matches or is_ephemeral_response or hasattr(event, '_feishu_background_card'):
+        ledger_id = getattr(event, 'ledger_message_id', None)
+        inbound = ledger_id or event.message_id
+        candidates = (getattr(event, '_feishu_terminal_card', None),
+                      getattr(event, '_feishu_claim_card', None),
+                      getattr(event, '_feishu_background_card', None), turn.get())
+        # A queued chain returns through its opener, but the terminal reply belongs to the last request.
+        matching = (card for card in candidates if card is not None and card.adapter is self
+                    and event.source.chat_id == card.event.source.chat_id
+                    and card.request_id and (inbound == card.request_id if inbound else card.event is event))
+        # A copied reply anchor must not outrank the card opened for that very message.
+        state = max(matching, key=lambda card: bool(inbound and card.event.message_id == inbound), default=None)
+        if state is None and not ledger_id:
+            state = next((card for card in candidates if card is not None and card.adapter is self
+                          and card.event is event and (card.resume_quote or card.pending)), None)
+        if state is None or is_ephemeral_response:
             token = bypass.set(True)
             try:
                 return await super().send_final_ledgered(event, session_key, text_content, metadata,
@@ -504,17 +547,21 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
             finally:
                 bypass.reset(token)
 
-        async def send(adapter, obligation_id):
+        async def send(adapter, obligation_id, send_metadata=metadata):
             release = (lambda: self._release_turn_marker(event)) if obligation_id is not None else None
-            return await send_quoted_answer(state, adapter, state.event, text_content, metadata,
+            return await send_quoted_answer(state, adapter, state.event, text_content, send_metadata,
                 release_turn_marker=release)
 
         return await ledger_bracket(self, event, session_key, text_content, send,
-                                    is_ephemeral_response=is_ephemeral_response)
+                                    is_ephemeral_response=is_ephemeral_response,
+                                    **({'metadata': metadata} if _LEDGER_ROUTES_REPLY else {}))
 
     async def on_processing_complete(self, event, outcome):
         state = getattr(event, '_feishu_claim_card', None) or getattr(event, '_feishu_background_card', None) or turn.get()
         if state is not None and state.adapter is self and state.owns_request(event):
+            if outcome != ProcessingOutcome.SUCCESS:
+                from .delegation import release
+                release(state)
             status = ('completed' if outcome == ProcessingOutcome.SUCCESS else
                       'cancelled' if outcome == ProcessingOutcome.CANCELLED else 'error')
             try:
@@ -523,5 +570,5 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
                     await state.finish(status=status)
             except Exception as exc:
                 log.warning('Native card terminal update failed (%s)', type(exc).__name__)
-        if not hasattr(event, '_feishu_background_card'):
+        if not getattr(event, 'internal', False):
             await super().on_processing_complete(event, outcome)
