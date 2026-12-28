@@ -153,13 +153,14 @@ def _emit_public_summary(runner, provider, api_mode, message):
     items = getattr(message, 'codex_reasoning_items', None)
     if not isinstance(items, list):
         return
+    events = getattr(_active.get()[6], '_feishu_public_events', None)
     parts, item_ids = [], set()
     for item in items:
         if not isinstance(item, dict) or item.get('type') != 'reasoning':
             continue
         ident = item.get('id')
         if isinstance(ident, str) and ident:
-            if ident in item_ids:
+            if ident in item_ids or (events and ident in events.summary_ids):
                 continue
             item_ids.add(ident)
         summary = item.get('summary')
@@ -181,41 +182,12 @@ def _publish_summary(scope, parts):
             runner.progress_callback(PUBLIC_SUMMARY_EVENT, '_thinking', caption)
 
 
-def _app_server_bridge(original):
-    @wraps(original)
-    def build(agent):
-        receive = original(agent)
-
-        def on_event(note):
-            result = receive(note)
-            scope = getattr(agent, '_feishu_summary_scope', None)
-            if scope is None or not isinstance(note, dict) or note.get('method') != 'item/completed':
-                return result
-            try:
-                params = note.get('params') or {}
-                item = params.get('item') or {}
-                parts = item.get('summary')
-                if (item.get('type') == 'reasoning' and item.get('id') and params.get('turnId')
-                        and isinstance(parts, list) and parts and all(isinstance(part, str) for part in parts)):
-                    _app_summary(*scope, (params['turnId'], item['id']), parts)
-            except Exception:
-                pass  # An optional card must never disrupt the native reader.
-            return result
-        return on_event
-    return build
-
-
-def _app_summary(scope, seen, key, parts):
-    _, _, _, runner, state, guard, agent, closed, _ = scope
-    if (closed.is_set() or state.phase != 'running' or runner._ctx._status_adapter is not state.adapter
-            or not runner._ctx._run_still_current() or runner._agent_interrupted()
-            or agent.reasoning_callback is not None):
-        return
-    with guard:
-        if key in seen:
-            return
-        seen.add(key)
-    _publish_summary(scope, parts)
+def owns_preview(runner):
+    scope = _active.get()
+    if scope and scope[3] is runner:
+        events = getattr(scope[6], '_feishu_public_events', None)
+        return events is not None and events.owns_preview
+    return False
 
 
 def record_response(*, task_id=None, turn_id=None, api_request_id=None, usage=None,
@@ -265,24 +237,28 @@ def _observe(original):
                 or str(getattr(ctx, 'inbound_message_id', None) or '') != str(state.event.message_id or '')
                 or not ctx.session_id):
             return original(runner, agent, *args, **kwargs)
-        if state.usage is None and not getattr(ctx, '_thinking_enabled', False):
+        if (state.usage is None and not getattr(ctx, '_thinking_enabled', False)
+                and not getattr(agent, 'interim_assistant_callback', None)):
             return original(runner, agent, *args, **kwargs)
         previous = getattr(agent, 'session_api_calls', 0)
         seen = set()
         closed, updates = Event(), set()
         marker = _active.set((str(ctx.session_id), state.usage, seen, runner, state, Lock(), agent, closed, updates))
-        app_summary = (getattr(agent, 'api_mode', None) == 'codex_app_server'
-                       and getattr(ctx, '_thinking_enabled', False) and _verified_summary_gap_release())
-        if app_summary:
-            agent._feishu_summary_scope = (_active.get(), set())
+        events = None
+        if (getattr(agent, 'api_mode', None) in ('codex_app_server', 'codex_responses')
+                and getattr(agent, 'provider', 'openai-codex') == 'openai-codex'
+                and _verified_summary_gap_release()):
+            from .codex_events import PublicEvents
+            events = PublicEvents(_active.get())
+            events.bind()
         result = None
         try:
             result = original(runner, agent, *args, **kwargs)
             return result
         finally:
             closed.set()
-            if app_summary:
-                del agent._feishu_summary_scope
+            if events:
+                events.unbind()
             for future in tuple(updates):
                 future.cancel()  # never await an optional live update at model-run completion
             _active.reset(marker)
@@ -309,12 +285,8 @@ def _observe(original):
 def install():
     # Match the native gateway boundary that already records a per-turn usage delta.
     # This is only a runtime observer in the plugin; old/changed Hermes keeps its original adapter.
-    from agent import codex_runtime
-    bridge = getattr(codex_runtime, 'make_codex_app_server_event_bridge', None)
-    if callable(bridge) and not _wrapped_here(bridge):
-        wrapped = _app_server_bridge(bridge)
-        wrapped._native_container_package = __package__
-        codex_runtime.make_codex_app_server_event_bridge = wrapped
+    from . import codex_events
+    codex_events.install()
     from gateway.run_turn_runner import TurnRunner
     name = '_run_conversation_with_approval'
     original = getattr(TurnRunner, name, None)

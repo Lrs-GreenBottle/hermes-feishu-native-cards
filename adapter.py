@@ -93,6 +93,8 @@ class NativeTurnCard(CardPage):
     delegation_updates: set = field(default_factory=set)
     native_commentary_pending: deque = field(default_factory=deque)
     native_progress_idle: tuple | None = None
+    public_items: deque = field(default_factory=deque)
+    public_task: asyncio.Task | None = None
     pending_summaries: dict = field(default_factory=dict)
     live_summary_updates: set = field(default_factory=set)
     loop: object = None
@@ -271,6 +273,30 @@ class NativeTurnCard(CardPage):
         self.extra_pages.clear()
         return True
 
+    def enqueue_public(self, text):
+        self.public_items.append(text)
+        self.loop.call_soon_threadsafe(self._wake_public)
+
+    def _wake_public(self):
+        if self.phase == 'running' and self.public_items and self.public_task is None:
+            self.public_task = asyncio.create_task(self._flush_public())
+
+    def _take_public(self):
+        while self.public_items:
+            self._store_block(self.public_items.popleft())
+
+    async def _flush_public(self):
+        try:
+            async with self.lock:
+                if self.phase == 'running' and self.public_items:
+                    self._take_public()
+                    await self.flush_live()
+        except Exception as exc:
+            log.warning('Public progress pending card refresh (%s)', type(exc).__name__)
+        finally:
+            self.public_task = None
+            self._wake_public()
+
     def _store_block(self, content, handle=None, *, title=None, plain=False, group=None, error=False):
         try:
             from agent.redact_phone_policy import redact_for_chat_egress
@@ -309,6 +335,7 @@ class NativeTurnCard(CardPage):
                 return SendResult(success=False, error='Native process turn already closed')
             if handle is not None and handle not in self.blocks:
                 return SendResult(success=False, error='Unknown native process handle')
+            self._take_public()
             self.transport_owners.add(scope.owner)
             is_new = handle is None
             handle = self._store_block(content, handle, title=title, plain=plain, group=group, error=error)
@@ -347,6 +374,7 @@ class NativeTurnCard(CardPage):
         self.stop_live_summaries()
         if not self.pending:
             self.phase = 'completed'  # async task cards stay open through the verified continuation
+        self._take_public()
         # A queued commentary can lose the race to the quoted final. Use the
         # native display filter and let the final snapshot own the waiting item.
         while not self.pending and self.native_commentary_pending:
@@ -380,6 +408,7 @@ class NativeTurnCard(CardPage):
             # A cancelled live PUT may already have reached Feishu. Close with a
             # full snapshot of the same card, including each accepted item once.
             if status == 'completed':
+                self._take_public()
                 for content in self.pending_summaries.values():
                     self._store_block(content)
             self.pending_summaries.clear()
@@ -425,7 +454,7 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
                     self._card_settlement_task = asyncio.create_task(self._card_settlement.run())
                 except OSError as exc:
                     log.warning('Feishu process card recovery unavailable (%s)', type(exc).__name__)
-            log.info('Native-outgoing Feishu adapter connected (v1.0.6; recoverable close; transport aggregation; immediate-status; group-reply-mention-r8; async-delegation; forward quote pairing)')
+            log.info('Native-outgoing Feishu adapter connected (v1.0.7; recoverable close; transport aggregation; immediate-status; group-reply-mention-r8; async-delegation; forward quote pairing)')
         return connected
 
     async def disconnect(self):

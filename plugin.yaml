@@ -1,6 +1,6 @@
 name: feishu-native-reasoning
 kind: platform
-version: "1.0.6"
+version: "1.0.7"
 description: Aggregate native Feishu progress into collapsible cards with a separate quoted final reply.
 requires_hermes: ">=1.0.0,<=1.1.1"
 requires_plugins:

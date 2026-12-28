@@ -328,6 +328,10 @@ def install():
 
     def progress(original):
         def wrapped(self, event_type, tool_name=None, preview=None, args=None, **kwargs):
+            if event_type == 'reasoning.available':
+                from .turn_usage import owns_preview
+                if owns_preview(self):
+                    return
             result = original(self, event_type, tool_name, preview, args, **kwargs)
             state = turn.get()
             if state is not None and state.adapter is getattr(self._ctx, '_status_adapter', None):

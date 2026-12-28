@@ -143,7 +143,7 @@ class LiveProgressTests(unittest.IsolatedAsyncioTestCase):
             state, runner, _, adapter, _, _, request = self.fixture(thinking=enabled)
             agent = NS(api_mode='codex_app_server', reasoning_callback=None, session_api_calls=0)
             received = []
-            receive = u._app_server_bridge(lambda agent: received.append)(agent)
+            receive = base.pkg.codex_events.app_server_bridge(lambda agent: received.append)(agent)
             item = dict(type='reasoning', id='r1', summary=['PUBLIC_SUMMARY'], content=['HIDDEN'])
             note = dict(method='item/completed', params=dict(turnId='t1', item=item))
 
@@ -159,7 +159,7 @@ class LiveProgressTests(unittest.IsolatedAsyncioTestCase):
                     await state.flush_live()
                     u._observe(native)(runner, agent)
                     receive(note)
-                    self.assertFalse(hasattr(agent, '_feishu_summary_scope'))
+                    self.assertFalse(hasattr(agent, '_feishu_public_events'))
                     self.assertEqual(len(received), 4)
                     if enabled:
                         state.prepare_final('ANSWER')
