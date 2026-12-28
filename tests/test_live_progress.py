@@ -45,7 +45,7 @@ class LiveProgressTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(worker.done())
                 self.assertTrue(runner._ctx.progress_queue.empty())
                 self.assertEqual(state.message_id, card)
-                self.assertIn('思考摘要：已核对文件格式。', next(iter(state.blocks.values()))['text'])
+                self.assertEqual(next(iter(state.blocks.values()))['text'], '已核对文件格式。')
                 self.assertEqual(sum(method == 'PUT' for method, _, _ in ops), 1)
                 self.assertEqual(adapter._send_raw_message.await_count, 1)
                 # The ordinary native tool sender still owns its own progress.
@@ -105,7 +105,7 @@ class LiveProgressTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(state.blocks)
             if not absorbed:
                 self.assertEqual(queue.get_nowait(), 'EARLIER_NATIVE_TOOL')
-            self.assertIn('思考摘要：已核对文件格式。', queue.get_nowait())
+            self.assertEqual(queue.get_nowait(), '💬 已核对文件格式。')
             self.assertTrue(queue.empty())
 
     async def test_native_reset_boundary_permits_new_live_summary(self):
@@ -202,7 +202,7 @@ class LiveProgressTests(unittest.IsolatedAsyncioTestCase):
             self.run_hook(state, runner, lambda emit, _: emit(base.normalized_receipt()))
             state.prepare_final('FINAL')
             await state.finish()
-            self.assertEqual(json.dumps(c.build_card(state), ensure_ascii=False).count('思考摘要'), 1)
+            self.assertEqual(json.dumps(c.build_card(state), ensure_ascii=False).count('已核对文件格式。'), 1)
             self.assertEqual(adapter._send_raw_message.await_count, 1)
 
     async def test_finish_keeps_pending_summary_without_waiting_for_live_update(self):
@@ -215,7 +215,7 @@ class LiveProgressTests(unittest.IsolatedAsyncioTestCase):
             release.wait(3)
 
         async def delayed_card(_adapter, method, path, body):
-            if not started.is_set() and method == 'PUT' and '思考摘要' in json.dumps(body, ensure_ascii=False):
+            if not started.is_set() and method == 'PUT' and '已核对文件格式。' in json.dumps(body, ensure_ascii=False):
                 started.set()
                 try:
                     await asyncio.Future()  # no network acknowledgement
@@ -242,9 +242,9 @@ class LiveProgressTests(unittest.IsolatedAsyncioTestCase):
                 n.turn.reset(token)
             self.assertTrue(result.success)
             self.assertEqual(adapter._send_with_retry.await_count, 1)
-            self.assertEqual(json.dumps(c.build_card(state), ensure_ascii=False).count('思考摘要'), 1)
+            self.assertEqual(json.dumps(c.build_card(state), ensure_ascii=False).count('已核对文件格式。'), 1)
             self.assertTrue(runner._ctx.progress_queue.empty())
-        self.assertIn('思考摘要', json.dumps([body for _, _, body in ops], ensure_ascii=False))
+        self.assertIn('已核对文件格式。', json.dumps([body for _, _, body in ops], ensure_ascii=False))
 
     async def test_unknown_release_and_retired_turn_cannot_emit_live_or_native_summary(self):
         for retired in (False, True):

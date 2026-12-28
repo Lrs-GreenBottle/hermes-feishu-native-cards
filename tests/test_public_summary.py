@@ -79,7 +79,7 @@ class PublicSummaryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(self.run_hook, state, runner, calls, native_preview=receipt)
             self.assertEqual(runner._ctx.progress_queue.qsize(), 1)
             text = runner._ctx.progress_queue.get_nowait()
-            self.assertIn('思考摘要：已核对文件格式。', text)
+            self.assertEqual(text, '💬 已核对文件格式。')
             token = n.turn.set(state)
             try:
                 self.assertTrue((await runner._send_progress_text(transport, text)).success)
@@ -92,7 +92,8 @@ class PublicSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('FINAL_SENTINEL', adapter._send_with_retry.await_args.kwargs['content'])
         self.assertIn('ou_fixture', adapter._send_with_retry.await_args.kwargs['content'])
         rendered = json.dumps([body for _, _, body in ops], ensure_ascii=False)
-        self.assertIn('思考摘要：已核对文件格式。', rendered)
+        self.assertIn('💬 已核对文件格式。', rendered)
+        self.assertNotIn('思考摘要：', rendered)
         for hidden in ('RAW_SENTINEL', 'ENCRYPTED_SENTINEL', 'FINAL_SENTINEL'):
             self.assertNotIn(hidden, rendered)
         self.assertIn('费用计入订阅', rendered)
@@ -118,7 +119,7 @@ class PublicSummaryTests(unittest.IsolatedAsyncioTestCase):
             emit(receipt, api_request_id='permitted')
         self.run_hook(state, runner, calls)
         self.assertEqual(runner._ctx.progress_queue.qsize(), 1)
-        self.assertIn('思考摘要：已核对文件格式。', runner._ctx.progress_queue.get_nowait())
+        self.assertEqual(runner._ctx.progress_queue.get_nowait(), '💬 已核对文件格式。')
         self.assertEqual(state.usage_label(), '')
 
     async def test_existing_native_preview_and_reasoning_receiver_not_intercepted(self):

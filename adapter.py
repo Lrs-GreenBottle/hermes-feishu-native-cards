@@ -515,7 +515,7 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
                     self._card_settlement_task = asyncio.create_task(self._card_settlement.run())
                 except OSError as exc:
                     log.warning('Feishu process card recovery unavailable (%s)', type(exc).__name__)
-            log.info('Native-outgoing Feishu adapter connected (v1.0.9; recoverable close; transport aggregation; immediate-status; group-reply-mention-r8; async-delegation; forward quote pairing)')
+            log.info('Native-outgoing Feishu adapter connected (v1.1.0; recoverable close; transport aggregation; immediate-status; group-reply-mention-r8; async-delegation; forward quote pairing)')
         return connected
 
     async def disconnect(self):

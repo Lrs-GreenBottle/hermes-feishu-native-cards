@@ -1,10 +1,12 @@
 # Hermes Feishu Native Cards
 
-Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **1.0.9**.
+Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **1.1.0**.
 
 Version 1.0.2 adds per-turn model token usage and estimated API cost next to the elapsed time on the completed progress card. Subscription usage is labelled accordingly; unknown costs are not fabricated and version 1.0.3 also displays the per-turn cost in group chats. It never reads account balance or billing history.
 
 Version 1.0.9 streams public Codex Responses and App Server summaries and commentary into the current card, updating the same item by ID as its text arrives. Public assistant text without a phase is shown only when a following tool item in the same response or turn confirms that it is interim. The native sender still owns tools, delegation and the separate quoted answer. It adds no model calls, does not show private reasoning or backfill progress at turn completion, and keeps the existing display switches.
+
+Version 1.1.0 distinguishes the two public text styles: direct interim commentary has a 💬 prefix, while explicitly typed public reasoning summaries are shown without an added caption. The native fallback queue retains Hermes' own progress formatting.
 
 **This is an independent, version-coupled adapter experiment, not an official Hermes plugin or an approved Marketplace entry.** It wraps private Hermes transport methods at runtime. That conflicts with the current catalog's [no-core-override rule](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission). The project is published as a reference implementation while requesting a supported upstream transport extension point.
 
@@ -40,6 +42,16 @@ The adapter does not generate reasoning, summarize tools, translate messages, ad
 - The loading image key is inherited from the upstream card layout. Availability may differ across Feishu applications; the status text and card updates do not depend on that image. See `NOTICE`.
 - Network ambiguity prevents a platform-wide exactly-once guarantee. Hermes/SDK retries and delivery-ledger recovery still have their own semantics.
 - The existing Feishu app needs the CardKit and messaging permissions required by the API calls below. This project does not auto-grant permissions or reauthorize your bot.
+
+## Encouraging public progress
+
+For model-generated text, the adapter displays the public summary and commentary events the model actually emits. If interim commentary is sparse, add a general progress-reporting instruction to your own assistant rules, for example:
+
+> Before calling tools, briefly tell the user what you plan to do; while working, promptly share progress and next steps.
+>
+> 在调用工具前，先向用户简短说明接下来准备做什么；执行过程中，及时分享工作进度和安排。
+
+This can encourage public commentary, but does not guarantee public summaries or commentary on every turn. Keep private reasoning private. No Hermes core source changes are needed.
 
 ## Installation (custom Git source; not a catalog listing)
 

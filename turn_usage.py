@@ -120,8 +120,7 @@ def _schedule_live_summary(runner, text, scope):
 
     if not live_guard():
         return True  # retired: do not put into any lane
-    from agent.i18n import t
-    content = t("gateway.progress.thinking_prefix", text=text)
+    content = text
 
     async def publish():
         await state.put(content, Purpose('process', id(state)), live_guard=live_guard)
@@ -177,9 +176,8 @@ def _publish_summary(scope, parts):
     runner = scope[3]
     text = redact_sensitive_text('\n\n'.join(parts), force=True, redact_url_credentials=True)
     if text.strip():
-        caption = '思考摘要：' + text
-        if not _schedule_live_summary(runner, caption, scope):
-            runner.progress_callback(PUBLIC_SUMMARY_EVENT, '_thinking', caption)
+        if not _schedule_live_summary(runner, text, scope):
+            runner.progress_callback(PUBLIC_SUMMARY_EVENT, '_thinking', text)
 
 
 def owns_preview(runner):

@@ -144,7 +144,7 @@ class PublicEvents:
                 visible = redact_sensitive_text(visible, force=True, redact_url_credentials=True)
             clean = GatewayStreamConsumer._clean_for_display(visible).strip()
             if clean and clean != '(empty)':
-                return '思考摘要：' + clean if summary else clean
+                return clean if summary or clean.startswith('💬') else '💬 ' + clean
             return ''
 
         self.card.enqueue_public(key, render, self.current)

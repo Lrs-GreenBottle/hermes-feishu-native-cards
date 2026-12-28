@@ -91,11 +91,11 @@ class CodexEvents(unittest.IsolatedAsyncioTestCase):
                 first = summary_frame('r1', 'FIRST ', 1)
                 yield first
                 yield first  # Replayed frame identity, not a second chunk.
-                self.assertEqual(live(), ['思考摘要：FIRST'])
+                self.assertEqual(live(), ['FIRST'])
                 yield summary_frame('r1', 'SECOND', 2)
                 yield item_frame(message('m1', phase='commentary'), done=False)
                 yield text_frame('m1', '已核对，')
-                self.assertEqual(live(), ['思考摘要：FIRST SECOND', '已核对，'])
+                self.assertEqual(live(), ['FIRST SECOND', '💬 已核对，'])
                 yield item_frame(summary)
                 yield text_frame('m1', '再检查。', 1)
                 yield item_frame(comment)
@@ -110,11 +110,11 @@ class CodexEvents(unittest.IsolatedAsyncioTestCase):
                               api_mode=agent.api_mode, provider=agent.provider,
                               assistant_message=NS(codex_reasoning_items=[summary]))
             runner.progress_callback('reasoning.available', '_thinking', 'LEGACY_ECHO', None)
-            self.assertEqual(live(), ['思考摘要：FIRST SECOND', '已核对，再检查。'])
+            self.assertEqual(live(), ['FIRST SECOND', '💬 已核对，再检查。'])
             return {}
 
         texts, wire = await self.exercise('codex_responses', native)
-        self.assertEqual(texts, ['思考摘要：FIRST SECOND', '已核对，再检查。'])
+        self.assertEqual(texts, ['FIRST SECOND', '💬 已核对，再检查。'])
         self.assertNotIn('ANSWER', wire)
         self.assertNotIn('LEGACY_ECHO', wire)
 
@@ -124,16 +124,37 @@ class CodexEvents(unittest.IsolatedAsyncioTestCase):
             frame = dict(item_frame(comment), sequence_number=42)
             def frames():
                 yield frame
-                self.assertEqual(live(), ['公开进度。'])
+                self.assertEqual(live(), ['💬 公开进度。'])
                 yield frame  # same wire sequence, real assembler still invokes commentary
                 yield dict(item_frame(message('m2', '公开进度。', 'commentary')), sequence_number=43)
                 yield dict(type='response.completed')
             self.responses(agent, frames(), on_commentary_message=agent.interim_assistant_callback)
-            self.assertEqual(live(), ['公开进度。', '公开进度。'])
+            self.assertEqual(live(), ['💬 公开进度。', '💬 公开进度。'])
             return {}
 
         texts, _ = await self.exercise('codex_responses', native)
-        self.assertEqual(texts, ['公开进度。', '公开进度。'])
+        self.assertEqual(texts, ['💬 公开进度。', '💬 公开进度。'])
+
+    async def test_public_styles_preserve_model_supplied_prefixes(self):
+        def native(runner, agent, live):
+            summary = dict(type='reasoning', id='r1', summary=[
+                dict(type='summary_text', text='思考摘要：模型原文。')])
+            def frames():
+                yield item_frame(summary)
+                yield item_frame(message('m1', phase='commentary'), done=False)
+                yield text_frame('m1', '💬 已检查。')
+                self.assertEqual(live(), ['思考摘要：模型原文。', '💬 已检查。'])
+                yield text_frame('m1', '继续。')
+                yield item_frame(message('m1', '💬 已检查。继续。', 'commentary'))
+                yield item_frame(message('m2', '下一步。', 'commentary'))
+                yield dict(type='response.completed')
+            self.responses(agent, frames(), on_commentary_message=agent.interim_assistant_callback)
+            self.assertEqual(live(), ['思考摘要：模型原文。', '💬 已检查。继续。', '💬 下一步。'])
+            return {}
+        texts, wire = await self.exercise('codex_responses', native)
+        self.assertEqual(texts, ['思考摘要：模型原文。', '💬 已检查。继续。', '💬 下一步。'])
+        self.assertNotIn('💬 💬', wire)
+        self.assertNotIn('ANSWER', wire)
 
     async def test_unphased_public_text_waits_for_tool_proof_and_never_owns_final(self):
         def native(runner, agent, live):
@@ -147,7 +168,7 @@ class CodexEvents(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(live(), [])
                 yield text_frame('old', 'LIC')
                 yield item_frame(tool, done=False, index=1)
-                self.assertEqual(live(), ['PUBLIC'])
+                self.assertEqual(live(), ['💬 PUBLIC'])
                 yield item_frame(before, index=0)
                 yield item_frame(message('new'), done=False, index=2)
                 yield text_frame('new', 'ANSWER')
@@ -156,10 +177,10 @@ class CodexEvents(unittest.IsolatedAsyncioTestCase):
                 yield dict(type='response.completed', response=dict(output=[before, tool, after]))
             self.responses(agent, frames())
             agent._emit_interim_assistant_message({'codex_message_items': [before, after], 'tool_calls': [{}]})
-            self.assertEqual(live(), ['PUBLIC'])
+            self.assertEqual(live(), ['💬 PUBLIC'])
             return {}
         texts, wire = await self.exercise('codex_responses', native)
-        self.assertEqual(texts, ['PUBLIC'])
+        self.assertEqual(texts, ['💬 PUBLIC'])
         self.assertNotIn('ANSWER', wire)
 
     async def test_display_switches_and_distinct_ids_with_same_words(self):
@@ -178,7 +199,7 @@ class CodexEvents(unittest.IsolatedAsyncioTestCase):
                                          (False, True, True), (False, False, True)]:
             texts, wire = await self.exercise('codex_responses', native, thinking=thinking, interim=interim,
                                               show=show, final='REPEAT')
-            expected = (['思考摘要：SUMMARY'] if thinking else []) + (['REPEAT', 'REPEAT'] if interim and show else [])
+            expected = (['SUMMARY'] if thinking else []) + (['💬 REPEAT', '💬 REPEAT'] if interim and show else [])
             self.assertEqual(texts, expected)
             self.assertNotIn('PRIVATE_', wire)
 
@@ -192,7 +213,7 @@ class CodexEvents(unittest.IsolatedAsyncioTestCase):
             def send(method, **params):
                 receive(dict(method='item/' + method, params=dict(turnId='t', **params)))
             send('reasoning/summaryTextDelta', itemId='r', summaryIndex=0, delta='公开摘要。')
-            self.assertEqual(live(), ['思考摘要：公开摘要。'])
+            self.assertEqual(live(), ['公开摘要。'])
             send('reasoning/textDelta', itemId='r', delta='PRIVATE_CHANNEL')
             send('completed', item=dict(type='reasoning', id='r', summary=['公开摘要。'], content=['PRIVATE_ITEM']))
             mid = dict(type='agentMessage', phase='commentary', id='m')
@@ -200,13 +221,13 @@ class CodexEvents(unittest.IsolatedAsyncioTestCase):
             agent._touch_activity.reset_mock()
             send('agentMessage/delta', itemId='m', delta='中途')
             agent._touch_activity.assert_called_once_with('codex app-server: item/agentMessage/delta')
-            self.assertEqual(live(), ['思考摘要：公开摘要。', '中途'])
+            self.assertEqual(live(), ['公开摘要。', '💬 中途'])
             send('completed', item=dict(mid, text='中途说明'))
             send('completed', item=dict(mid, text='中途说明'))
             send('completed', item=dict(type='agentMessage', id='u', text='下一步查工具'))
-            self.assertEqual(live(), ['思考摘要：公开摘要。', '中途说明'])
+            self.assertEqual(live(), ['公开摘要。', '💬 中途说明'])
             send('started', item=dict(type='commandExecution', id='tool'))
-            self.assertEqual(live(), ['思考摘要：公开摘要。', '中途说明', '下一步查工具'])
+            self.assertEqual(live(), ['公开摘要。', '💬 中途说明', '💬 下一步查工具'])
             agent.tool_progress_callback.assert_called_once()
             final = dict(type='agentMessage', phase='final_answer', id='f')
             send('started', item=final)
@@ -216,7 +237,7 @@ class CodexEvents(unittest.IsolatedAsyncioTestCase):
             return {}
 
         texts, wire = await self.exercise('codex_app_server', native)
-        self.assertEqual(texts, ['思考摘要：公开摘要。', '中途说明', '下一步查工具'])
+        self.assertEqual(texts, ['公开摘要。', '💬 中途说明', '💬 下一步查工具'])
         self.assertNotIn('PRIVATE_', wire)
         self.assertNotIn('ANSWER', wire)
 
@@ -225,17 +246,17 @@ class CodexEvents(unittest.IsolatedAsyncioTestCase):
             def frames():
                 yield item_frame(message('m', phase='commentary'), done=False)
                 yield text_frame('m', '公开。<thi')
-                self.assertEqual(live(), ['公开。'])
+                self.assertEqual(live(), ['💬 公开。'])
                 yield text_frame('m', 'nk>PRIVATE_TAG')
-                self.assertEqual(live(), ['公开。'])
+                self.assertEqual(live(), ['💬 公开。'])
                 yield text_frame('m', '</think>\npassword: UNSETTLED')
-                self.assertEqual(live(), ['公开。'])
+                self.assertEqual(live(), ['💬 公开。'])
                 yield item_frame(message('m', '公开。<think>PRIVATE_TAG</think>', 'commentary'))
             self.responses(agent, frames())
             live()
             return {}
         texts, wire = await self.exercise('codex_responses', native)
-        self.assertEqual(texts, ['公开。'])
+        self.assertEqual(texts, ['💬 公开。'])
         self.assertNotIn('PRIVATE_TAG', wire)
         self.assertNotIn('UNSETTLED', wire)
         self.assertNotIn('<thi', wire)
