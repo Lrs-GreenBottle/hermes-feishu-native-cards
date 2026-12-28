@@ -25,13 +25,15 @@ def duration(ms):
     return f'{seconds:.1f} 秒' if seconds < 60 else f'{math.floor(seconds / 60)} 分 {math.floor(seconds % 60)} 秒'
 
 
-def card_title(status, elapsed_ms, page=0):
+def card_title(status, elapsed_ms, page=0, usage=''):
     done = status != 'running'
     label = '用时 ' + duration(elapsed_ms) if done else '思考中'
     if done and status != 'completed':
         label = STATUS_TEXT.get(status, '过程显示受限') + ' · ' + label
     if page:
         label += f' · 续卡 {page + 1}'
+    elif done and usage:
+        label += ' · ' + usage
     return {'tag': 'plain_text', 'content': label, 'text_size': 'notation',
             'text_color': 'red' if status in ('error', 'abandoned') else 'grey',
             'i18n_content': {'zh_cn': label, 'en_us': label}}
@@ -40,7 +42,8 @@ def card_title(status, elapsed_ms, page=0):
 def _card(state, content, status=None, page=0):
     status = status or state.phase
     done = status != 'running'
-    title = card_title(status, state.elapsed_ms, page)
+    usage_label = getattr(state, 'usage_label', None)
+    title = card_title(status, state.elapsed_ms, page, usage_label() if done and not page and usage_label else '')
     panel = {'tag': 'collapsible_panel', 'expanded': not done,
                  'header': {'title': title, 'vertical_align': 'center', 'icon_position': 'right',
                             'icon_expanded_angle': -180, 'icon': {'tag': 'standard_icon', 'color': 'grey',

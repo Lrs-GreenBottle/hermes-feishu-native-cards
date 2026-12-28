@@ -27,7 +27,8 @@ from gateway.config import Platform
 from gateway.platform_registry import PlatformEntry, platform_registry
 
 from_fixtures = NS(profile_name='default',
-    register_platform=lambda **kwargs: platform_registry.register(PlatformEntry(**kwargs)))
+    register_platform=lambda **kwargs: platform_registry.register(PlatformEntry(**kwargs)),
+    register_hook=lambda *_: None)
 pkg.register(from_fixtures)
 from gateway.run_turn_progress import GatewayTurnProgressMixin
 from gateway.stream_consumer import GatewayStreamConsumer
@@ -375,9 +376,12 @@ class Acceptance(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(s.count('测') for s in rendered), 20000)
         self.assertTrue(all(sum(line.startswith('```') for line in s.splitlines()) == 2 for s in rendered))
 
-    async def test_registration_has_no_model_or_tool_event_hooks(self):
-        ctx = NS(profile_name='default', register_platform=lambda **kw: None)
-        pkg.register(ctx)  # no register_hook method: any old content hook fails this test
+    async def test_registration_has_only_a_read_only_usage_hook(self):
+        hooks = []
+        ctx = NS(profile_name='default', register_platform=lambda **kw: None,
+                 register_hook=lambda name, callback: hooks.append((name, callback)))
+        pkg.register(ctx)
+        self.assertEqual(hooks, [('post_api_request', pkg.turn_usage.record_response)])
 
     async def test_other_profile_registers_nothing(self):
         pkg.register(NS(profile_name='laicai'))
@@ -611,6 +615,7 @@ class Acceptance(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_new_content_generator_or_native_control_copy(self):
         combined = '\n'.join((ROOT / name).read_text() for name in ('adapter.py','native_transport.py','delivery.py','__init__.py'))
+        combined = combined.replace("ctx.register_hook('post_api_request', record_response)", '')
         for forbidden in ('extract_reasoning(', 'register_hook(', '_progress_build_message(',
                           '_run_agent_build_turn_context', 'context.progress_queue =',
                           'tool_mode'):

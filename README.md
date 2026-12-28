@@ -1,6 +1,10 @@
 # Hermes Feishu Native Cards
 
-Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **1.0.1**.
+Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **1.0.6**.
+
+Version 1.0.2 adds per-turn model token usage and estimated API cost next to the elapsed time on the completed progress card. Subscription usage is labelled accordingly; unknown costs are not fabricated and version 1.0.3 also displays the per-turn cost in group chats. It never reads account balance or billing history.
+
+Version 1.0.6 keeps pending public summaries and waiting commentary on the same card when the answer arrives before a live update finishes. It also accepts completed App Server reasoning summary arrays on Hermes 1.1.1 when thinking progress is enabled. It never requests additional model output. The provider may return no summary.
 
 **This is an independent, version-coupled adapter experiment, not an official Hermes plugin or an approved Marketplace entry.** It wraps private Hermes transport methods at runtime. That conflicts with the current catalog's [no-core-override rule](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission). The project is published as a reference implementation while requesting a supported upstream transport extension point.
 
@@ -32,7 +36,7 @@ The adapter does not generate reasoning, summarize tools, translate messages, ad
 - This published version supports the **default profile**. Locally customized named-profile copies are distributed separately.
 - It registers the Feishu platform factory using the bundled registration metadata, subclasses the bundled adapter, and wraps private `GatewayStreamConsumer` / `GatewayTurnProgressMixin` methods. It does not edit Hermes files on disk, but it does change their in-process method bindings.
 - Both `thinking_progress` and `interim_assistant_messages` may surface similar text in some provider paths. This adapter preserves independent native messages rather than guessing that similar text is a duplicate. For commentary-only progress, use the configuration below.
-- Enabling `thinking_progress` does not guarantee a model will supply a reasoning event. `show_reasoning` may instead prepend the last reasoning block to the final answer; it is not a separate live-card source.
+- With `thinking_progress` enabled, this adapter can recover explicitly typed public Codex Responses `summary_text` when Hermes v1.1.1 suppresses the completed preview after streaming despite having no Feishu reasoning receiver. This recovery never reads generic reasoning deltas, raw reasoning or final replies; existing native progress and delegation events retain their original behavior. A runtime or provider without a typed summary may show no additional summary text. `show_reasoning` may instead prepend the last reasoning block to the final answer; it is not a separate live-card source.
 - The loading image key is inherited from the upstream card layout. Availability may differ across Feishu applications; the status text and card updates do not depend on that image. See `NOTICE`.
 - Network ambiguity prevents a platform-wide exactly-once guarantee. Hermes/SDK retries and delivery-ledger recovery still have their own semantics.
 - The existing Feishu app needs the CardKit and messaging permissions required by the API calls below. This project does not auto-grant permissions or reauthorize your bot.

@@ -4,6 +4,7 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 
 from gateway.platforms.base import SendResult, _thread_metadata_for_event
@@ -20,6 +21,7 @@ from .delivery import CardRejected, card_request, send_quoted_answer
 from .native_transport import answer_receipts, bypass, install, purpose, turn
 from .settlement import CLOSE_SETTINGS, CardSettlement, claim
 from .forward_quote import ForwardQuoteMixin
+from .turn_usage import ModelUsage
 
 log = logging.getLogger(__name__)
 UPDATE_INTERVAL = .12
@@ -28,10 +30,12 @@ RATE_LIMIT_DELAYS = (.5, 1.0, 2.0)
 
 def footer_settings():
     from hermes_cli.config import load_config_readonly
+    from gateway.display_config import resolve_display_setting
     cfg = load_config_readonly()
     settings = ((((cfg.get('plugins') or {}).get('entries') or {}).get('feishu-native-reasoning') or {}).get('settings') or {})
     footer = settings.get('footer') or {}
-    return {'status': footer.get('status') is True}
+    return {'status': footer.get('status') is True,
+            'show_cost': resolve_display_setting(cfg, 'feishu', 'show_cost') is True}
 
 
 def process_display_enabled():
@@ -87,6 +91,10 @@ class NativeTurnCard(CardPage):
     prompted: set = field(default_factory=set)
     child_process_groups: dict = field(default_factory=dict)
     delegation_updates: set = field(default_factory=set)
+    native_commentary_pending: deque = field(default_factory=deque)
+    native_progress_idle: tuple | None = None
+    pending_summaries: dict = field(default_factory=dict)
+    live_summary_updates: set = field(default_factory=set)
     loop: object = None
     resume_quote: str | None = None
     resume_sender: str | None = None
@@ -94,16 +102,24 @@ class NativeTurnCard(CardPage):
     needs_sync: bool = True
     claim_owner: list | None = None
     finish_status: str | None = None
+    usage: ModelUsage | None = field(init=False, default=None)
     elapsed_ms: float = 0
     last_update: float = 0
     nonce: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
     def __post_init__(self):
         self.started_at = self.clock()
+        if self.footer.get('show_cost'):
+            self.usage = ModelUsage()
         try:
             self.loop = asyncio.get_running_loop()
         except RuntimeError:
             pass
+
+    def usage_label(self):
+        if self.usage is None:
+            return ''
+        return self.usage.label(partial=self.phase in ('cancelled', 'error', 'abandoned'))
 
     def owns_request(self, event):
         return self.event is event or bool(event.message_id and event.message_id == self.event.message_id
@@ -129,9 +145,11 @@ class NativeTurnCard(CardPage):
         if journal is not None:
             journal.forget(page.card_id)
 
-    async def request(self, method, path, body, *, sequenced=False, page=None):
+    async def request(self, method, path, body, *, sequenced=False, page=None, live_guard=None):
         page = page or self
         for attempt in range(len(RATE_LIMIT_DELAYS) + 1):
+            if live_guard is not None and not live_guard():
+                raise asyncio.CancelledError
             payload = dict(body)
             if sequenced:
                 page.sequence += 1
@@ -144,9 +162,10 @@ class NativeTurnCard(CardPage):
                     raise
                 await asyncio.sleep(RATE_LIMIT_DELAYS[attempt])
 
-    async def operation(self, method, suffix, *, page=None, **body):
+    async def operation(self, method, suffix, *, page=None, live_guard=None, **body):
         page = page or self
-        return await self.request(method, f'cards/{page.card_id}{suffix}', body, sequenced=True, page=page)
+        return await self.request(method, f'cards/{page.card_id}{suffix}', body, sequenced=True, page=page,
+                                  **({'live_guard': live_guard} if live_guard is not None else {}))
 
     async def ensure_card(self, payload, page, running):
         if page.message_id:
@@ -181,13 +200,13 @@ class NativeTurnCard(CardPage):
         self.last_update = self.clock()
         log.info('Native outgoing process card created')
 
-    async def _flush_page(self, payload, page):
+    async def _flush_page(self, payload, page, *, live_guard=None):
         if payload == page.last_payload:
             return
         if self.phase == 'running':
             await asyncio.sleep(max(0, UPDATE_INTERVAL - (self.clock() - self.last_update)))
         await self.operation('PUT', '', page=page, card={'type': 'card_json',
-            'data': payload})
+            'data': payload}, **({'live_guard': live_guard} if live_guard is not None else {}))
         page.last_payload = payload
         self.checkpoint(page, payload=payload)
         self.last_update = self.clock()
@@ -252,45 +271,65 @@ class NativeTurnCard(CardPage):
         self.extra_pages.clear()
         return True
 
-    async def put(self, content, scope, handle=None, *, title=None, plain=False, group=None, error=False):
+    def _store_block(self, content, handle=None, *, title=None, plain=False, group=None, error=False):
+        try:
+            from agent.redact_phone_policy import redact_for_chat_egress
+            text = redact_for_chat_egress(content if plain or error else self.adapter.format_message(content))
+        except Exception:
+            text = '［原生出站正文无法安全脱敏，已隐藏］'
+        if group is not None and handle is not None:
+            text = self.blocks[handle]['text'] + '\n' + text
+        # Keep the bundled transport's own plain-text versus Markdown choice.
+        # A plain native error starting with '1.' must not acquire list formatting.
+        markdown = self.adapter._build_outbound_payload(text)[0] == 'post'
+        if handle is None:
+            handle = f'nf_{self.nonce}_{len(self.blocks) + 1}'
+            self.blocks[handle] = {'text': text,
+                'active': True, 'markdown': False if plain or error else markdown, 'error': error,
+                'title': title, 'group': group, 'element_id': f'native_{len(self.blocks) + 1}'}
+            if group is not None:
+                self.child_process_groups[group] = handle
+            self.needs_sync = True
+        else:
+            block = self.blocks[handle]
+            if block['text'] != text or block['markdown'] != markdown or not block['active']:
+                block.update(text=text, markdown=markdown, active=True)
+                self.needs_sync = True
+        return handle
+
+    async def put(self, content, scope, handle=None, *, title=None, plain=False, group=None, error=False,
+                  live_guard=None):
         async with self.lock:
+            if live_guard is not None and (not live_guard() or not self.message_id or not self.card_id
+                    or self.extra_pages or self.uncertain_send or self.stream_closed):
+                return SendResult(success=False, error='Live summary no longer eligible')
             if group is not None:
                 handle = self.child_process_groups.get(group)
             if self.phase != 'running':
                 return SendResult(success=False, error='Native process turn already closed')
             if handle is not None and handle not in self.blocks:
                 return SendResult(success=False, error='Unknown native process handle')
-            try:
-                from agent.redact_phone_policy import redact_for_chat_egress
-                text = redact_for_chat_egress(content if plain or error else self.adapter.format_message(content))
-            except Exception:
-                text = '［原生出站正文无法安全脱敏，已隐藏］'
-            if group is not None and handle is not None:
-                text = self.blocks[handle]['text'] + '\n' + text
-            # Keep the bundled transport's own plain-text versus Markdown choice.
-            # A plain native error starting with '1.' must not acquire list formatting.
-            markdown = self.adapter._build_outbound_payload(text)[0] == 'post'
             self.transport_owners.add(scope.owner)
             is_new = handle is None
-            if handle is None:
-                handle = f'nf_{self.nonce}_{len(self.blocks) + 1}'
-                self.blocks[handle] = {'text': text,
-                    'active': True, 'markdown': False if plain or error else markdown, 'error': error,
-                    'title': title, 'group': group, 'element_id': f'native_{len(self.blocks) + 1}'}
-                if group is not None:
-                    self.child_process_groups[group] = handle
-                self.needs_sync = True
-            else:
-                block = self.blocks[handle]
-                if block['text'] != text or block['markdown'] != markdown or not block['active']:
-                    block.update(text=text, markdown=markdown, active=True)
-                    self.needs_sync = True
+            handle = self._store_block(content, handle, title=title, plain=plain, group=group, error=error)
+            if live_guard is not None:
+                self.pending_summaries.pop(live_guard, None)
             try:
                 if self.needs_sync:
-                    await self.flush_live()
+                    if live_guard is None:
+                        await self.flush_live()
+                    else:
+                        # Only update the confirmed existing card. Never start a
+                        # new IM/continuation card or retry a rejected larger payload.
+                        cards = build_cards(self)
+                        if len(cards) != 1:
+                            raise RuntimeError('Live summary exceeds existing page')
+                        await self._flush_page(json.dumps(cards[0], ensure_ascii=False), self,
+                                               live_guard=live_guard)
+                        self.needs_sync = False
             except Exception as exc:
                 # Don't manufacture success from a buffer or invent an actual Feishu ID.
-                if is_new and not any(page.uncertain_send for page in self.pages()):
+                if is_new and live_guard is None and not any(page.uncertain_send for page in self.pages()):
                     self.blocks[handle]['active'] = False
                 log.warning('Native process transport failed (%s)', type(exc).__name__)
                 return SendResult(success=False, error='Native process card delivery failed')
@@ -299,9 +338,22 @@ class NativeTurnCard(CardPage):
                 'card_message_id': self.message_id, 'card_id': self.card_id,
                 'card_message_ids': tuple(page.message_id for page in self.pages() if page.message_id)})
 
+    def stop_live_summaries(self):
+        # No draining or waiting: cancel only this optional live-only transport.
+        for future in tuple(self.live_summary_updates):
+            future.cancel()
+
     def prepare_final(self, text):
+        self.stop_live_summaries()
         if not self.pending:
             self.phase = 'completed'  # async task cards stay open through the verified continuation
+        # A queued commentary can lose the race to the quoted final. Use the
+        # native display filter and let the final snapshot own the waiting item.
+        while not self.pending and self.native_commentary_pending:
+            _, consumer, raw = self.native_commentary_pending.popleft()
+            visible = consumer._clean_for_display(raw)
+            if visible.strip() and visible.strip() != text.strip():
+                self._store_block(visible)
         for block in self.blocks.values():
             # Raw stream previews never enter blocks. Hide only an exact copy
             # of the authoritative completed final; preserve other native text.
@@ -311,6 +363,7 @@ class NativeTurnCard(CardPage):
                 block['active'] = False
 
     async def finish(self, status='completed'):
+        self.stop_live_summaries()
         if status == 'completed' and self.pending:
             return SendResult(success=True, message_id=self.message_id, raw_response={'process_only': True, 'waiting': True})
         if status == 'completed':
@@ -324,6 +377,12 @@ class NativeTurnCard(CardPage):
         async with self.lock:
             if self.process_result is not None:
                 return self.process_result
+            # A cancelled live PUT may already have reached Feishu. Close with a
+            # full snapshot of the same card, including each accepted item once.
+            if status == 'completed':
+                for content in self.pending_summaries.values():
+                    self._store_block(content)
+            self.pending_summaries.clear()
             self.finish_status = status
             if not self.stream_closed:
                 self.elapsed_ms = max(0, (self.clock() - self.started_at) * 1000)
@@ -334,7 +393,7 @@ class NativeTurnCard(CardPage):
                 return self.process_result
             for page in self.pages():
                 self.checkpoint(page, status=status)
-            if visible or (published and status in ('error', 'abandoned')):
+            if visible or (published and (self.usage_label() or status in ('error', 'abandoned'))):
                 await self.flush_live()
             else:
                 if not await self.clear_empty_pages():
@@ -366,7 +425,7 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
                     self._card_settlement_task = asyncio.create_task(self._card_settlement.run())
                 except OSError as exc:
                     log.warning('Feishu process card recovery unavailable (%s)', type(exc).__name__)
-            log.info('Native-outgoing Feishu adapter connected (v1.0.1; recoverable close; transport aggregation; immediate-status; group-reply-mention-r8; async-delegation; forward quote pairing)')
+            log.info('Native-outgoing Feishu adapter connected (v1.0.6; recoverable close; transport aggregation; immediate-status; group-reply-mention-r8; async-delegation; forward quote pairing)')
         return connected
 
     async def disconnect(self):

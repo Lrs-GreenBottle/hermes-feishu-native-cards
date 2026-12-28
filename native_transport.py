@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from inspect import signature
+from queue import Queue
 
 turn = ContextVar('feishu_outbound_turn', default=None)
 purpose = ContextVar('feishu_outbound_purpose', default=None)
@@ -89,6 +90,12 @@ def _wrap_async(cls, name, lane):
             full = self._display_payload(text)
         if selected == 'final':
             full = state.final_sources.get(id(self), full)
+        if name == '_send_commentary' and hasattr(state, 'native_commentary_pending'):
+            if state.phase != 'running':
+                return False
+            pending = state.native_commentary_pending
+            if pending and pending[0][1] is self:
+                pending.popleft()
         token = purpose.set(Purpose(selected, id(self), full))
         try:
             return await original(self, *args, **kwargs)
@@ -147,6 +154,64 @@ def _wrap_sync(cls, name):
     setattr(cls, name, wrapped)
 
 
+def _wrap_commentary(cls):
+    original = cls.on_commentary
+    if _wrapped_here(original):
+        return
+
+    @wraps(original)
+    def wrapped(self, text):
+        state = _state_for(self)
+        if state is None or not text or state.phase != 'running':
+            return original(self, text)
+        # Queue exactly once through the native callback; the native consumer
+        # owns ordering, display/egress filtering, sends and delivery receipts.
+        pending = state.native_commentary_pending
+        identity = (object(), self, text)
+        pending.append(identity)
+        try:
+            result = original(self, text)
+        except Exception:
+            pending.remove(identity)
+            raise
+        loop = getattr(self, '_run_loop_ref', None)
+        wake = getattr(self, '_done_wake', None)
+        if loop is not None and wake is not None:
+            try:
+                loop.call_soon_threadsafe(wake.set)
+            except RuntimeError:
+                pass  # a retired loop/consumer must not cause another send
+        return result
+
+    wrapped._native_container_package = __package__
+    cls.on_commentary = wrapped
+
+
+def _wrap_progress_reset(cls):
+    original = cls._reset_progress_bubble
+    if _wrapped_here(original):
+        return
+
+    @wraps(original)
+    def wrapped(self, progress):
+        result = original(self, progress)
+        state = turn.get()
+        if (state is not None and progress.adapter is state.adapter
+                and not progress.progress_lines and progress.progress_msg_id is None
+                and not (progress.owed_bubbles or progress.owed_tail)):
+            queue = self._ctx.progress_queue
+            if not isinstance(queue, Queue):
+                return result
+            # A native content boundary closed the last mutable progress bubble.
+            # Counting queue admissions (not text) also fences consumed but unsent lines.
+            with queue.mutex:
+                state.native_progress_idle = (queue, queue.unfinished_tasks - len(queue.queue))
+        return result
+
+    wrapped._native_container_package = __package__
+    cls._reset_progress_bubble = wrapped
+
+
 def _wrap_receipt(cls, name):
     original = getattr(cls, name)
     if _wrapped_here(original):
@@ -192,7 +257,7 @@ def _wrap_recall_status(gateway_run):
 
 
 def install():
-    from . import delegation, followup
+    from . import delegation, followup, turn_usage
     delegation.validate()
     # Lazy: register() must not import GatewayRunner while the importing main
     # thread is waiting for plugin discovery's worker (cold-start deadlock).
@@ -231,6 +296,13 @@ def install():
         _wrap_sync(cls, name)
     for name in receipts:
         _wrap_receipt(GatewayStreamConsumer, name)
+    # Only the current supported private transport contracts expose this wake
+    # and reset boundary; older runtimes keep their original paths.
+    if callable(getattr(GatewayStreamConsumer, 'on_commentary', None)):
+        _wrap_commentary(GatewayStreamConsumer)
+    if callable(getattr(GatewayTurnProgressMixin, '_reset_progress_bubble', None)):
+        _wrap_progress_reset(GatewayTurnProgressMixin)
     _wrap_recall_status(gateway_run)
     delegation.install()
     followup.install()
+    turn_usage.install()

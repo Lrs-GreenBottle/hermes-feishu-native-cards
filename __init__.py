@@ -1,4 +1,4 @@
-"""Wrap native Feishu output; never subscribe to model/tool content events."""
+"""Wrap native Feishu output and observe numeric usage and explicitly public summaries."""
 from .adapter import CardFeishuAdapter
 from .feishu_bridge import platform_options
 
@@ -22,3 +22,5 @@ def register(ctx):
     options = platform_options(_legacy_options)
     options['adapter_factory'] = CardFeishuAdapter
     ctx.register_platform(**options)
+    from .turn_usage import record_response
+    ctx.register_hook('post_api_request', record_response)
