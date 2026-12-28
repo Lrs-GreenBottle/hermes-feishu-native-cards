@@ -6,6 +6,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from threading import Lock
 
 from gateway.platforms.base import SendResult, _thread_metadata_for_event
 from inspect import signature
@@ -93,8 +94,11 @@ class NativeTurnCard(CardPage):
     delegation_updates: set = field(default_factory=set)
     native_commentary_pending: deque = field(default_factory=deque)
     native_progress_idle: tuple | None = None
-    public_items: deque = field(default_factory=deque)
+    public_items: dict = field(default_factory=dict)
+    public_lock: object = field(default_factory=Lock)
     public_task: asyncio.Task | None = None
+    public_wake: asyncio.Event = field(default_factory=asyncio.Event)
+    public_handles: dict = field(default_factory=dict)
     pending_summaries: dict = field(default_factory=dict)
     live_summary_updates: set = field(default_factory=set)
     loop: object = None
@@ -202,10 +206,10 @@ class NativeTurnCard(CardPage):
         self.last_update = self.clock()
         log.info('Native outgoing process card created')
 
-    async def _flush_page(self, payload, page, *, live_guard=None):
+    async def _flush_page(self, payload, page, *, live_guard=None, immediate=False):
         if payload == page.last_payload:
             return
-        if self.phase == 'running':
+        if self.phase == 'running' and not immediate:
             await asyncio.sleep(max(0, UPDATE_INTERVAL - (self.clock() - self.last_update)))
         await self.operation('PUT', '', page=page, card={'type': 'card_json',
             'data': payload}, **({'live_guard': live_guard} if live_guard is not None else {}))
@@ -219,11 +223,11 @@ class NativeTurnCard(CardPage):
                                  settings=CLOSE_SETTINGS)
             page.stream_closed = True
 
-    async def flush_live(self):
+    async def flush_live(self, *, immediate=False):
         self.needs_sync = True
         while True:
             try:
-                await self._sync_pages()
+                await self._sync_pages(immediate=immediate)
                 self.needs_sync = False
                 return
             except CardRejected as exc:
@@ -233,7 +237,7 @@ class NativeTurnCard(CardPage):
                 # permits smaller continuation pages; never discard source content.
                 self.page_budget //= 2
 
-    async def _sync_pages(self):
+    async def _sync_pages(self, *, immediate=False):
         cards = build_cards(self)
         for index, card in enumerate(cards):
             if index > len(self.extra_pages):
@@ -245,7 +249,8 @@ class NativeTurnCard(CardPage):
                 await self.ensure_card(payload, page, running)
             if not running:
                 await self._close_page(page)
-            await self._flush_page(payload, page)
+            # The batch may contain new items on more than one continuation page.
+            await self._flush_page(payload, page, immediate=immediate)
         # Editing or deleting a long message can make previously published tail pages obsolete.
         while len(self.extra_pages) >= len(cards):
             page = self.extra_pages[-1]
@@ -273,29 +278,87 @@ class NativeTurnCard(CardPage):
         self.extra_pages.clear()
         return True
 
-    def enqueue_public(self, text):
-        self.public_items.append(text)
-        self.loop.call_soon_threadsafe(self._wake_public)
+    def enqueue_public(self, key, render, guard):
+        with self.public_lock:
+            wake = key not in self.public_items
+            self.public_items[key] = render, guard
+        if wake:
+            self.loop.call_soon_threadsafe(self._wake_public)
 
     def _wake_public(self):
-        if self.phase == 'running' and self.public_items and self.public_task is None:
+        if self.phase != 'running' or not self.public_items:
+            return
+        if self.public_task is None:
             self.public_task = asyncio.create_task(self._flush_public())
+        else:
+            with self.public_lock:
+                if any(key not in self.public_handles for key in self.public_items):
+                    self.public_wake.set()  # a new event must not wait behind its predecessor's deltas
 
-    def _take_public(self):
-        while self.public_items:
-            self._store_block(self.public_items.popleft())
+    def _take_public(self, *, defer_revisions=False):
+        with self.public_lock:
+            if defer_revisions and all(key in self.public_handles for key in self.public_items):
+                return None
+            updates, self.public_items = self.public_items, {}
+        changes = {}
+        immediate = False
+        for key, (render, guard) in updates.items():
+            if not guard():
+                continue
+            handle = self.public_handles.get(key)
+            try:
+                text = render()
+            except Exception as exc:
+                log.warning('Public progress rendering unavailable (%s)', type(exc).__name__)
+                continue
+            if text or handle is not None:
+                changes[key] = (text, handle)
+                immediate |= handle is None
+        if defer_revisions and not immediate and changes:
+            # No new visible item. Keep the latest revisions coalesced while
+            # waiting; never let an empty/withheld text bypass the rate limit.
+            with self.public_lock:
+                self.public_items = {**{key: updates[key] for key in changes}, **self.public_items}
+            return None
+        for key, (text, handle) in changes.items():
+            if text:
+                self.public_handles[key] = self._store_block(text, handle)
+            elif self.blocks[handle]['active']:
+                self.blocks[handle]['active'] = False
+                self.needs_sync = True
+        return immediate
 
     async def _flush_public(self):
         try:
-            async with self.lock:
-                if self.phase == 'running' and self.public_items:
-                    self._take_public()
-                    await self.flush_live()
+            while self.phase == 'running':
+                self.public_wake.clear()
+                async with self.lock:
+                    if self.phase != 'running' or not self.public_items:
+                        return
+                    delay = UPDATE_INTERVAL - (self.clock() - self.last_update)
+                    immediate = self._take_public(defer_revisions=delay > 0)
+                    if immediate is not None:
+                        if self.needs_sync:
+                            await self.flush_live(immediate=immediate)
+                        return
+                # Only revisions wait. A new item can wake the same sender.
+                delay = UPDATE_INTERVAL - (self.clock() - self.last_update)
+                if delay > 0:
+                    try:
+                        await asyncio.wait_for(self.public_wake.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
         except Exception as exc:
             log.warning('Public progress pending card refresh (%s)', type(exc).__name__)
         finally:
             self.public_task = None
             self._wake_public()
+
+    def stop_public(self):
+        with self.public_lock:
+            self.public_items.clear()
+        if self.public_task is not None:
+            self.public_task.cancel()
 
     def _store_block(self, content, handle=None, *, title=None, plain=False, group=None, error=False):
         try:
@@ -335,7 +398,7 @@ class NativeTurnCard(CardPage):
                 return SendResult(success=False, error='Native process turn already closed')
             if handle is not None and handle not in self.blocks:
                 return SendResult(success=False, error='Unknown native process handle')
-            self._take_public()
+            immediate = self._take_public()
             self.transport_owners.add(scope.owner)
             is_new = handle is None
             handle = self._store_block(content, handle, title=title, plain=plain, group=group, error=error)
@@ -344,7 +407,7 @@ class NativeTurnCard(CardPage):
             try:
                 if self.needs_sync:
                     if live_guard is None:
-                        await self.flush_live()
+                        await self.flush_live(immediate=immediate)
                     else:
                         # Only update the confirmed existing card. Never start a
                         # new IM/continuation card or retry a rejected larger payload.
@@ -352,7 +415,7 @@ class NativeTurnCard(CardPage):
                         if len(cards) != 1:
                             raise RuntimeError('Live summary exceeds existing page')
                         await self._flush_page(json.dumps(cards[0], ensure_ascii=False), self,
-                                               live_guard=live_guard)
+                                               live_guard=live_guard, immediate=immediate)
                         self.needs_sync = False
             except Exception as exc:
                 # Don't manufacture success from a buffer or invent an actual Feishu ID.
@@ -374,7 +437,7 @@ class NativeTurnCard(CardPage):
         self.stop_live_summaries()
         if not self.pending:
             self.phase = 'completed'  # async task cards stay open through the verified continuation
-        self._take_public()
+            self.stop_public()
         # A queued commentary can lose the race to the quoted final. Use the
         # native display filter and let the final snapshot own the waiting item.
         while not self.pending and self.native_commentary_pending:
@@ -382,10 +445,10 @@ class NativeTurnCard(CardPage):
             visible = consumer._clean_for_display(raw)
             if visible.strip() and visible.strip() != text.strip():
                 self._store_block(visible)
-        for block in self.blocks.values():
-            # Raw stream previews never enter blocks. Hide only an exact copy
-            # of the authoritative completed final; preserve other native text.
-            if text and block['text'] == text:
+        public = set(self.public_handles.values())
+        for handle, block in self.blocks.items():
+            # Public wire items have their own identity, even if the final repeats words.
+            if handle not in public and text and block['text'] == text:
                 if block['active']:
                     self.process_result = None
                 block['active'] = False
@@ -402,13 +465,11 @@ class NativeTurnCard(CardPage):
         if self.process_result is not None:
             return self.process_result
         self.phase = status
+        self.stop_public()
         async with self.lock:
             if self.process_result is not None:
                 return self.process_result
-            # A cancelled live PUT may already have reached Feishu. Close with a
-            # full snapshot of the same card, including each accepted item once.
             if status == 'completed':
-                self._take_public()
                 for content in self.pending_summaries.values():
                     self._store_block(content)
             self.pending_summaries.clear()
@@ -454,7 +515,7 @@ class CardFeishuAdapter(ForwardQuoteMixin, bundled.FeishuAdapter):
                     self._card_settlement_task = asyncio.create_task(self._card_settlement.run())
                 except OSError as exc:
                     log.warning('Feishu process card recovery unavailable (%s)', type(exc).__name__)
-            log.info('Native-outgoing Feishu adapter connected (v1.0.7; recoverable close; transport aggregation; immediate-status; group-reply-mention-r8; async-delegation; forward quote pairing)')
+            log.info('Native-outgoing Feishu adapter connected (v1.0.9; recoverable close; transport aggregation; immediate-status; group-reply-mention-r8; async-delegation; forward quote pairing)')
         return connected
 
     async def disconnect(self):

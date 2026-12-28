@@ -147,17 +147,21 @@ class LiveProgressTests(unittest.IsolatedAsyncioTestCase):
             item = dict(type='reasoning', id='r1', summary=['PUBLIC_SUMMARY'], content=['HIDDEN'])
             note = dict(method='item/completed', params=dict(turnId='t1', item=item))
 
+            async def wait_for_live_update():
+                await until(lambda: not state.public_items and state.public_task is None)
+
             def native(runner, agent):
                 receive(dict(method='item/reasoning/textDelta', params=dict(delta='HIDDEN')))
                 receive(note)
                 receive(note)
+                asyncio.run_coroutine_threadsafe(wait_for_live_update(), state.loop).result(3)
                 return {}
 
             token = n.turn.set(state)
             try:
-                with patch.object(a, 'card_request', request):
+                with patch.object(a, 'card_request', request), patch.object(a, 'UPDATE_INTERVAL', 0):
                     await state.flush_live()
-                    u._observe(native)(runner, agent)
+                    await asyncio.to_thread(u._observe(native), runner, agent)
                     receive(note)
                     self.assertFalse(hasattr(agent, '_feishu_public_events'))
                     self.assertEqual(len(received), 4)

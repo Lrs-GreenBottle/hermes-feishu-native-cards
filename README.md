@@ -1,10 +1,10 @@
 # Hermes Feishu Native Cards
 
-Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **1.0.7**.
+Experimental Feishu/Lark progress-card adapter for Hermes Agent, version **1.0.9**.
 
 Version 1.0.2 adds per-turn model token usage and estimated API cost next to the elapsed time on the completed progress card. Subscription usage is labelled accordingly; unknown costs are not fabricated and version 1.0.3 also displays the per-turn cost in group chats. It never reads account balance or billing history.
 
-Version 1.0.7 reads public Codex Responses summary parts and commentary directly from stream events, and completed public App Server items from the display bridge. Items are rendered at safe completion boundaries and deduplicated by ID within a turn. The native sender still owns tools, delegation and the separate quoted answer. This plugin adds no model requests. The provider may omit public summaries.
+Version 1.0.9 streams public Codex Responses and App Server summaries and commentary into the current card, updating the same item by ID as its text arrives. Public assistant text without a phase is shown only when a following tool item in the same response or turn confirms that it is interim. The native sender still owns tools, delegation and the separate quoted answer. It adds no model calls, does not show private reasoning or backfill progress at turn completion, and keeps the existing display switches.
 
 **This is an independent, version-coupled adapter experiment, not an official Hermes plugin or an approved Marketplace entry.** It wraps private Hermes transport methods at runtime. That conflicts with the current catalog's [no-core-override rule](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission). The project is published as a reference implementation while requesting a supported upstream transport extension point.
 
